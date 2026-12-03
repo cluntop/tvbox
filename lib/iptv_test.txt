@@ -39,7 +39,7 @@ CCTV,http://74.91.26.218:82/live/cctv10hd.m3u8$LR•IPV4•86『线路30』
 CCTV,http://38.75.136.137:98/gslb/dsdqpub/sjdl.m3u8?auth=testpub$LR•IPV4•86『线路31』
 CCTV,http://74.91.26.218:82/live/cctv17hd.m3u8$LR•IPV4•86『线路32』
 CCTV,http://38.75.136.137:98/gslb/dsdqpub/hjjc.m3u8?auth=testpub$LR•IPV4•86『线路33』
-CCTV,https://v4-51aa161c5d4755d1da25ba8c966e4be7.livehwc4.com/play.kankanlive.com/live/1698423397390920.m3u8?sub_m3u8=true&edge_slice=true&user_session_id=a684da9154953ba5397784504a261b2c$LR•IPV4•86『线路34』
+CCTV,https://v4-51aa161c5d4755d1da25ba8c966e4be7.livehwc4.com/play.kankanlive.com/live/1698423397390920.m3u8?sub_m3u8=true&edge_slice=true&user_session_id=03f1a3e3119cd457c68d53bc0fc736ab$LR•IPV4•86『线路34』
 CCTV,https://live-play-hls.cctvnews.cctv.com/CCTVChannel/channel_cctv4_mbd.m3u8?auth_key=1796281200-1-b59134a2ead43d7f783f943c8f535e7bb80c5169575b2e8efcd5b3ddea21b41c-fd41c0b801553f769a6a04fbae93c4ff&yid=b59134a2ead43d7f783f943c8f535e7bb80c5169575b2e8efcd5b3ddea21b41c$LR•IPV4•86『线路35』
 CCTV,https://v4-702cae17a28d6e4f0c0002bba021d934.livehwc4.com/play.kankanlive.com/live/1698423397390920.m3u8?sub_m3u8=true&edge_slice=true&user_session_id=ed0c761bef165c5fc673f1ba23201767$LR•IPV4•86『线路36』
 CCTV,https://v4-51aa161c5d4755d1da25ba8c966e4be7.livehwc4.com/play.kankanlive.com/live/1698423397390920.m3u8?sub_m3u8=true&edge_slice=true&user_session_id=0f6d2ba38cea026927689fdb13adfdfa$LR•IPV4•86『线路37』
@@ -260,6 +260,7 @@ NOW NEWS,http://cdn.163189.xyz/163189/now$LR•IPV4
 凤凰卫视香港台,http://php.jdshipin.com/TVOD/iptv.php?id=fhhk$LR•IPV4•3『线路2』
 凤凰卫视香港台,http://r.jdshipin.com/yDoTN$LR•IPV4•3『线路3』
 台视新闻,http://38.64.72.148/hls/modn/list/4013/chunklist1.m3u8$LR•IPV4
+中视,https://raw.githubusercontent.com/ChiSheng9/iptv/master/TV09.m3u8$LR•IPV4
 
 更新时间,#genre#
 关于本源(iptv365.org),https://gitlab.com/p2v5/wangtv/-/raw/main/about1080p.mp4$LR•IPV4
@@ -661,7 +662,6 @@ HBO,http://tvsen7.aynascope.net/hbo/index.m3u8$LR•IPV4•20『线路19』
 HBO,http://tvsen7.aynascope.net/hbo2/index.m3u8$LR•IPV4•20『线路20』
 
 台湾台📶,#genre#
-中视HD,https://raw.githubusercontent.com/ChiSheng9/iptv/master/TV09.m3u8$LR•IPV4
 HISTORY,http://138.121.15.230:9002/HISTORY-2/index.m3u8$LR•IPV4•28『线路1』
 HISTORY,http://45.177.114.114/HISTORY_2/index.m3u8$LR•IPV4•28『线路2』
 HISTORY,http://45.177.114.114/HISTORY/index.m3u8$LR•IPV4•28『线路3』
@@ -1180,9 +1180,6 @@ YOUNG,https://tyt-samsungus.amagi.tv/playlist.m3u8$LR•IPV4
 浙江留学,http://ali-vl.cztv.com/channels/lantian/channel009/360p.m3u8$LR•IPV4
 绍兴公共,http://live.shaoxing.com.cn/video/s10001-sxtv2/index.m3u8$LR•IPV4
 义乌新闻综合,https://44911.hlsplay.aodianyun.com/tv_radio_44911/tv_channel_1796.m3u8?auth_key=4830573978-0-0-92824c2c03f95906a3c49a4aa28f1709&extra_key=Yc1XsmxOKy2UBoPM4Wy5vCPsEYqnj06taCR2SRB2Xrg2w28NPilH03KdIbbM5wgSql-VBohSnoO9AOKl94q2t2DWMftz-XB-2qUX-UjXcS80StcSZahBFjrKLivXaRjiY5r2NOMKWMKFbv-S0Bz2G6iEXgCK8yGjtrFHDcPfAQEE0pvXq0Bwy34b7We8zARN&ali_ffmpeg_version=mpengine$LR•IPV4
-浙江经济,https://ali-m-l.cztv.com/channels/lantian/channel003/1080p.m3u8$LR•IPV4•3『线路1』
-浙江经济,http://ali-m-l.cztv.com/channels/lantian/channel003/1080p.m3u8$LR•IPV4•3『线路2』
-浙江经济,http://ali-m-l.cztv.com/channels/lantian/channel03/1080p.m3u8#https://ali-m-l.cztv.com/channels/lantian/channel003/1080p.m3u8#http://ali-m-l.cztv.com/channels/lantian/channel003/1080p.m3u8$LR•IPV4•3『线路3』
 浙江钱江,https://ali-m-l.cztv.com/channels/lantian/channel002/1080p.m3u8$LR•IPV4•3『线路1』
 浙江钱江,https://ali-m-l.cztv.com/channels/lantian/channel002/1080p.m3u8?$LR•IPV4•3『线路2』
 浙江钱江,http://ali-m-l.cztv.com/channels/lantian/channel02/1080p.m3u8$LR•IPV4•3『线路3』
