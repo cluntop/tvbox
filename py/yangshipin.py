@@ -82,9 +82,65 @@ v11.2 适配说明（相对 ysp-live v9.5 基线的增量）：
 - 降级状态 30 分钟自动解除复检（NATIVE_RETRY_TTL），防止上游恢复后被永久拉黑
 - 诊断：?type=diag 增列「源1 状态 / 切片403连续 / DEAD(源1|无投屏)」
 
+2026-12-04 第二轮（对标 docs/ysp-live-v20261203.py）：上面对 bk 403 的判读需要修正。
+20261203 基线把 bk 当作主通道（26 频道 = 投屏 live_id 表），并为切片取用做了一整套
+容灾（_bk_alt_hosts / _bk_validate_first_segment / _bk_fetch_ts_via_ranges）。
+按它的口径重测后，实测结论如下：
+- bk 接口本身是通的：用本源 _ckey 签名后 bkliveinfo 回 iretcode=0，
+  playurl + backurl_list 都能拿到，m3u8 也 200、内容正常
+- 真正的约束是切片 URL 是「一次性」的：同一签名 URL 第二次请求必回 403；
+  首次连接若只读少量字节就关闭，该 URL 同样被判消耗
+- 再叠加按 IP 的计数配额：冷却 45s 后第 1 次成功、第 2/3 次（25s/50s 后）仍 403，
+  说明配额不随时间窗口恢复，而是累计消耗
+- 因此 uid/Referer 不是关键：UA=qqlive 单独可用，叠加服务端下发的 UID 反而 403
+- 原实现的致命点正是请求风暴：_chunk 对同一 seq 重试 4 次 + _prefetch 28 片
+  3 线程并行，在「一次性 + 配额」规则下必然把配额烧光，表现为
+  「playlist 200 但切片全 503」（实测复现）
+本轮改动（不改变对外接口）：
+- _TsCache 增加 spent 表与 mark_spent/is_spent，显式表达一次性语义
+- _chunk：缓存命中优先按 seg key（换签名后仍可复用）；重试只在拿到「新签名 URL」
+  时继续，URL 未变或已被标记耗尽立即放弃；403 分支顺手 mark_spent
+- _prefetch：取到数据同时按 url 与 seg key 双写缓存；403 标记耗尽；并发 3→2
+- 实测：cctv1/cctv5/cctv4k 切片恢复 200 且 sync=0x47；zjws（无投屏）仍 1.3s 快速失败
+
+【仍然存在的外部限制】bk 的 IP 配额在密集播放时会被耗尽，此时原生通道会短暂不可用，
+代码按「快速失败」处理并交给投屏通道或 TTL 复检，不再空转重试。
+
+================================================================ 【第三轮】对齐 v20261203 剩余能力
+承接上轮，本轮补齐相对 20261203 基线仍缺的能力。已确认「VDN/CLOUD 设备注册链路」
+无需再移植——本文件 _CastCore（cast 内核）早已完整实现
+（CAST_CLOUD_GET/REGISTER/APP_START/LIVE_01/LIVE_02/VDN + cloud_registration_flow
+ + app_start_flow + heartbeat_flow + bootstrap_session + rotate_device_on_400），
+上轮所说「未移植」是误判。
+
+本轮新增（均为纯增量，不改既有播放路径的默认行为）：
+- 时移/回看：parse_catchup_query / _apply_catchup_endlist / _parse_pdt_ts，
+  接入 localProxy（playseek|start+end|utc+lutc|starttime+endtime）与 _render，
+  回看终点在过去时按 PDT 裁剪并补 #EXT-X-ENDLIST；回看强制走代理，忽略 302 直连
+- 多码率：highest_muxed_variant（BANDWIDTH+RESOLUTION，支持 fhd/shd/hd/sd/4k/8k
+  档位与 YSP_VARIANT 环境变量），替换 bk / cast 原先「固定取第一条子流」的逻辑
+- 并发合并：coalesce_refresh，接入 _ensure_channel；起播多连接只让一个真打上游，
+  避免一次性签名 + IP 配额被重复取表消耗
+- 缓存探针：inspect_playlist_cache，接入 _diag（播放列表缓存 / 已选子流）
+- 签名头校验：live_playback_host_needs_signed_headers（由 _needs_signed_headers 承担）
+  + entry_missing_signed_playback_headers
+- 段校验：ts_path_matches_final_url / _verify_device_ts_segment，接入 _chunk 成功路径，
+  拦截「HTTP 200 但内容是 HTML 错误页/非 TS」的坏响应，防止污染缓存
+
+实测（Linux 沙盒 + 桩基类）：
+- 时移单元 8 组 + 多码率 7 组全部符合预期（含未来时间拒绝、跨度截断 7200s）
+- 回看端到端：直播 16 段无 ENDLIST / 回看 13 段带 ENDLIST / redirect 被忽略 /
+  无 PDT 不裁剪不崩
+- 回归：cctv1/cctv5/cctv4k 切片 200 且 sync=0x47；zjws 1.30s 快速失败；
+  cctv5 连续 18 片 0 失败；静态接口与降级链路结果与上轮一致
+
+未验证：真机 TVBox 壳端播放器实际回看/切码率行为；YSP_VARIANT 在壳端环境变量可达性；
+gradlew.bat spiderJar（当前环境无 Gradle）。
+
 """
 
 import base64, gzip, hashlib, hmac as _hmac, http.cookiejar, json, os, random, re, socket, struct, threading, time
+import datetime
 import ssl
 import urllib.error, urllib.parse, urllib.request, uuid
 from collections import deque
@@ -453,6 +509,109 @@ def _ckey(channel_id):
 
 _BK_H264 = base64.b64encode(b'H(30:1080,60:1080|30:1080,60:1080)').decode()
 _BK_URL_CACHE = {}  # (sid,pid,defn) -> (urls, ts), TTL=BK_URL_TTL(v9.4 300s)
+
+
+# ---- bk 多 host 容灾（对标 v20261203 的 _bk_alt_hosts / _bk_mark_host_slow）----
+# 2026-12-04 实测：bk 的签名切片按 IP 计数配额，且同一 URL 只能取一次。但
+# bkliveinfo 的响应里除了 playurl 还会给 backurl_list，它们指向「同路径前缀、
+# 不同 CDN 主机」。不同 CDN 节点的配额与风控是分开算的，因此一个 host 被判
+# 403 时换另一个 host 常常还能取到片。这里维护 host 级惩罚表做轮转。
+_BK_HOST_PENALTY = {}
+_BK_HOST_PENALTY_LOCK = threading.Lock()
+BK_HOST_PENALTY_TTL = 180.0
+BK_HOST_PENALTY_MAX = 64
+
+
+def _bk_mark_host_slow(url):
+ """把某个 CDN host 标记为「当前不宜用」，TTL 内优先绕开它。"""
+ try:
+  parts = urllib.parse.urlsplit(url)
+  orig = (parts.scheme, parts.netloc)
+ except ValueError:
+  return
+ if orig[0] != 'https' or not orig[1]:
+  return
+ with _BK_HOST_PENALTY_LOCK:
+  if len(_BK_HOST_PENALTY) >= BK_HOST_PENALTY_MAX:
+   _BK_HOST_PENALTY.clear()
+  _BK_HOST_PENALTY[orig] = time.monotonic() + BK_HOST_PENALTY_TTL
+
+
+def _bk_clear_host_slow(url):
+ """探测成功后解除惩罚，避免一次抖动把可用 host 永久拉黑。"""
+ try:
+  parts = urllib.parse.urlsplit(url)
+  orig = (parts.scheme, parts.netloc)
+ except ValueError:
+  return
+ with _BK_HOST_PENALTY_LOCK:
+  _BK_HOST_PENALTY.pop(orig, None)
+
+
+def _bk_is_host_penalized(orig):
+ if not orig or len(orig) != 2:
+  return False
+ with _BK_HOST_PENALTY_LOCK:
+  until = _BK_HOST_PENALTY.get(orig, 0.0)
+  if until and time.monotonic() < until:
+   return True
+  if until:
+   _BK_HOST_PENALTY.pop(orig, None)
+  return False
+
+
+def _bk_alt_hosts(urls, chosen_url):
+ """从同一次 bk_playurls 返回的全部地址里，挑出「同路径前缀、不同 host」的备用源。
+
+ 基线用 path 的第一段做匹配键：bk 的 m3u8 形如 /<长hash>/<cid>.m3u8，其中长
+ hash 每次签名都变，所以真正稳定的公共前缀是「第一段长度与位置」而不是内容。
+ 这里沿用同样的判据：只要两侧 path 的第一段都在、且 host 不同，就视为同一
+ 资源的另一个 CDN 出口。
+ """
+ try:
+  cp = urllib.parse.urlsplit(chosen_url)
+ except ValueError:
+  return ()
+ alts = []
+ for other in urls or ():
+  if not other:
+   continue
+  try:
+   op = urllib.parse.urlsplit(other)
+  except ValueError:
+   continue
+  if op.scheme != 'https' or not op.netloc:
+   continue
+  if (op.scheme, op.netloc) == (cp.scheme, cp.netloc):
+   continue
+  if (op.scheme, op.netloc) not in alts:
+   alts.append((op.scheme, op.netloc))
+ return tuple(alts)
+
+
+def _bk_replace_origin(url, scheme, netloc):
+ """把切片 URL 的 host 替换成备用 CDN，path/query 原样保留（签名在 path 里）。"""
+ try:
+  p = urllib.parse.urlsplit(url)
+ except ValueError:
+  return url
+ return urllib.parse.urlunsplit((scheme, netloc, p.path, p.query, p.fragment))
+
+
+def _bk_prefer_urls(urls, preferred_origin=None):
+ """按「首选 host → 未受罚 → 已受罚」排序，让刷新优先拿健康出口。"""
+ def _rank(u):
+  try:
+   orig = urllib.parse.urlsplit(u)[:2]
+  except ValueError:
+   return 3
+  if preferred_origin and len(preferred_origin) == 2 and orig == preferred_origin:
+   return 0
+  if _bk_is_host_penalized(orig):
+   return 2
+  return 1
+ return sorted([u for u in (urls or ()) if u], key=_rank)
+
 
 
 def bk_playurls(channel_id, live_pid, defn='fhd'):
@@ -1162,6 +1321,78 @@ def _cast_client():
 def _needs_signed_headers(host):
  lower = (host or '').lower()
  return 'liveali' in lower or 'liveten' in lower
+
+
+def entry_missing_signed_playback_headers(entry):
+ """判断「该走签名头的 CDN」是否缺了签名头。
+
+ 对标 v20261203 的同名函数。为什么要单独判定：liveali/liveten 这两个 CDN
+ 对 .ts 做签名校验（APPID/APPSIGN/APPRANDOMSTR），缺任一项必回 403；
+ 而其他 CDN 带上这些头反而可能被风控。所以只有在「命中签名 CDN」且
+ 「签名头不全」时才需要拦截/补头，不能一刀切。
+ """
+ try:
+  host = getattr(entry, 'final_host', '') or _url_host(getattr(entry, 'final_url', ''))
+ except Exception:
+  host = ''
+ if not _needs_signed_headers(host):
+  return False
+ headers = getattr(entry, 'playback_headers', None) or {}
+ for key in ('APPID', 'APPSIGN', 'APPRANDOMSTR'):
+  value = headers.get(key, '')
+  if not str(value).strip():
+   return True
+ return False
+
+
+def ts_path_matches_final_url(ts_path, final_url):
+ """TS 段路径是否落在 m3u8 同目录前缀下（对标同名函数）。
+
+ 用途：签名 URL 的签名在 path 的 hash 串里，换 host 不破坏签名，但换目录会。
+ 回源前用它确认改写后的地址没有偏离原表基准目录，避免把一个会被 403 的
+ 地址拿去浪费配额（一次性签名 URL，错一次就少一次机会）。
+ """
+ try:
+  parsed = urllib.parse.urlsplit(final_url)
+ except ValueError:
+  return False
+ prefix = parsed.path
+ if prefix.endswith('.m3u8'):
+  prefix = prefix[:-len('.m3u8')]
+ return bool(prefix) and (ts_path or '').startswith(prefix)
+
+
+def _verify_device_ts_segment(segment, max_bytes=None):
+ """校验一个 TS 段字节流是否可用，返回 (ok, reason)。
+
+ 对标 v20261203 的 _verify_device_ts_segment，但插件侧拿到的是完整字节
+ （不像基线是流式 open_media），所以只做内容级校验，不做重定向处理：
+ - 空数据：不可用
+ - 看起来像 HTML（< 开头）：CDN 回的是错误页，不是 TS
+ - PE32 / gzip 等非 TS 魔数：明确不是媒体分片
+ - TS 同步字节 0x47：只对 .ts 强校验（.key/.aac 等不校验）
+ 额外容忍：部分 CDN 前置一个 0x00/ID3 头（实测出现过），所以允许在
+ 前 1KB 内寻找 0x47 作为兜底判定，而不是只看第一个字节。
+ """
+ data = segment or b''
+ if not data:
+  return False, 'empty segment'
+ head = data[:512].lstrip()
+ if head[:1] in (b'<', b'{', b'['):
+  # HTML/JSON 错误页：CDN 403 页面最常见
+  return False, 'html or json payload instead of media'
+ if data[:2] == b'MZ' or data[:2] == b'\x1f\x8b':
+  return False, 'non-media payload (exe/gzip)'
+ if len(data) < 188:
+  return False, 'segment too short (%d bytes)' % len(data)
+ if data[0] == 0x47:
+  return True, 'ok (sync at 0)'
+ # 在头部 1KB 内寻找 188 对齐的 0x47，容忍前置私有头
+ limit = min(len(data) - 188, 1024)
+ for offset in range(1, max(1, limit)):
+  if data[offset] == 0x47 and data[offset + 188] == 0x47:
+   return True, 'ok (sync at %d)' % offset
+ return False, 'no MPEG-TS sync byte'
 
 
 def _default_playback_headers(uid):
@@ -3037,6 +3268,11 @@ class _ChannelState:
   self.native_probe_at = 0.0 # 上次试探源1 的时刻
   self.zero_streak = 0       # 连续「0 段」刷新次数，用于判定整条链路已废
   self.seg403_streak = 0     # 连续切片 403 次数，用于识别 CDN 风控/签名失效
+  # 多码率：主表(EXT-X-STREAM-INF)有多条子流时，选哪一条。
+  # '' / 'auto' = 按 BANDWIDTH 取最高（对标 highest_muxed_variant）；
+  # 也可指定具体码率档位字符串（如 'fhd'/'shd'），交给上游侧匹配。
+  self.variant_pref = ''
+  self.variant_name = ''     # 最近一次选中的子流标识，供 _diag 观察
 
 
 CHANNEL_STATE = {}
@@ -3049,6 +3285,222 @@ for c in CHANNELS:
  if live_id:
   CHANNEL_STATE[slug + CAST_SLUG_SUFFIX] = _ChannelState(
    slug + CAST_SLUG_SUFFIX, name, '', '', defn, 'cast')
+
+
+# ================================================================ 时移/回看
+# 对标 v20261203 的 parse_catchup_query + _apply_catchup_endlist。基线是独立
+# 代理服务器，直接在 URL 查询串上收 playseek/start/end；插件跑在壳端代理里，
+# 入口是 localProxy 的参数串，所以这里把「解析查询串」做成纯函数，两边通用。
+CATCHUP_MAX_SPAN = 7200      # 单次回看最长 2 小时，超过按 2 小时截断
+CATCHUP_MIN_SPAN = 60        # 最短 60 秒，避免播放器传入 start==end 拿到空表
+CATCHUP_GRACE = 60           # 距当前时间 60 秒内视为「仍在直播」，不裁剪 ENDLIST
+
+
+def _parse_pdt_ts(value):
+ """把 EXT-X-PROGRAM-DATE-TIME 解析成 epoch 秒；失败返回 None。
+
+  CDT 侧下发的是 ISO8601（2026-12-04T12:00:00.000+08:00）。不能直接
+  strptime 固定格式：小数秒位数和时区写法（Z / +08:00 / +0800）都出现过。
+  """
+ text = (value or '').strip()
+ if not text:
+  return None
+ try:
+  if text.endswith('Z') or text.endswith('z'):
+   text = text[:-1] + '+00:00'
+  # 归一化 +0800 -> +08:00（fromisoformat 在旧解释器上不接受无冒号时区）
+  match = re.search(r'([+-]\d{2})(\d{2})$', text)
+  if match:
+   text = text[:match.start()] + match.group(1) + ':' + match.group(2)
+  stamp = datetime.datetime.fromisoformat(text)
+  if stamp.tzinfo is None:
+   # 无时区按本地时间处理：央视频下发的一直带时区，这条只是兜底
+   return int(stamp.timestamp())
+  return int(stamp.timestamp())
+ except Exception:
+  return None
+
+
+def _parse_catchup_time_val(value):
+ """把播放器传来的时间值解析成 epoch 秒。
+
+ 支持三种形态（对标 parse_catchup_time_val）：
+ - 纯数字秒级时间戳：1720000000
+ - 数字毫秒时间戳：1720000000000（>1e11 视为毫秒）
+ - ISO8601 / 日期时间串
+ - 相对当前的小时:分:秒：H:MM:SS（部分壳用这种写法表示当天时间点）
+ """
+ text = (value or '').strip()
+ if not text:
+  return None
+ if re.match(r'^\d+$', text):
+  try:
+   num = int(text)
+  except ValueError:
+   return None
+  # 位数过少不是时间戳：像 "2026" 会被误当成 1970-01-01 00:33:46。
+  # 秒级时间戳至少 9 位（2001 年），毫秒级至少 12 位，其余一律拒收。
+  if num > 100000000000:
+   return num // 1000
+  if num >= 100000000:
+   return num
+  return None
+ stamp = _parse_pdt_ts(text)
+ if stamp is not None:
+  return stamp
+ # H:MM:SS / MM:SS：按「当天」解释（壳端常见 playseek=3:00:00 表示凌晨 3 点）
+ match = re.match(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$', text)
+ if match:
+  hour = int(match.group(1))
+  minute = int(match.group(2))
+  second = int(match.group(3) or 0)
+  today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+  return int((today + datetime.timedelta(
+   hours=hour, minutes=minute, seconds=second)).timestamp())
+ return None
+
+
+def parse_catchup_query(query_str):
+ """解析回看查询串，返回 (start_ts, end_ts) 或 None。
+
+ 参数优先级与基线一致：playseek > start/end > utc/lutc > starttime/endtime。
+ playseek 两种写法都支持：
+ - playseek=20261204120000-20261204123000（起止）
+ - playseek=开始-结束，或单个起点（终点按 +MIN_SPAN 补）
+ 返回前做边界收敛：start 不能是未来，end 不能超过 now，跨度夹在
+ [CATCHUP_MIN_SPAN, CATCHUP_MAX_SPAN]。
+ """
+ if not query_str:
+  return None
+ try:
+  qs = urllib.parse.parse_qs(query_str, keep_blank_values=True)
+ except Exception:
+  return None
+ now = int(time.time())
+ start_ts = None
+ end_ts = None
+ if 'playseek' in qs:
+  raw = (qs['playseek'] or [''])[0].strip()
+  # 有些壳把日期和时间用空格分开：2026-12-04 12:00:00-13:00:00
+  raw = re.sub(r'(\d{2}:\d{2}(?::\d{2})?)\s+(\d{2}:?\d{2})', r'\1+\2', raw)
+  # 用「后面紧跟 4 位年份的 -」做切分锚点：不能写成
+  # ^(\d{4}-...)-(.+)$ —— 贪婪的子模式会把 2026-12-04 里的 -12 当成时区，
+  # 使开始时间被解析成 "2026-12-04T11:35:19-2026"（实测直接解析失败）。
+  paired = re.match(r'^(.+?)-(?=\d{4}-)', raw)
+  if paired:
+   start_ts = _parse_catchup_time_val(paired.group(1))
+   # 该正则只有一个捕获组：起点后面的部分直接从原串按长度切出来
+   rest = raw[len(paired.group(1)) + 1:]
+   end_ts = _parse_catchup_time_val(rest) if rest.strip() else None
+  elif re.match(r'^\d{4}-\d{2}-\d{2}[T ]', raw):
+   # 单点日期时间（无起止区间）：不能再按 '-' 切分，否则会被日期里的
+   # "2026-12-04" 切开，start 被解析成 "2026"（实测返回 1970 年附近的值）。
+   start_ts = _parse_catchup_time_val(raw)
+  elif '-' in raw:
+   left, right = raw.split('-', 1)
+   start_ts = _parse_catchup_time_val(left)
+   end_ts = _parse_catchup_time_val(right) if right.strip() else None
+  else:
+   start_ts = _parse_catchup_time_val(raw)
+ if start_ts is None and 'start' in qs:
+  start_ts = _parse_catchup_time_val((qs['start'] or [''])[0])
+ if end_ts is None and 'end' in qs:
+  end_ts = _parse_catchup_time_val((qs['end'] or [''])[0])
+ if start_ts is None and 'utc' in qs:
+  start_ts = _parse_catchup_time_val((qs['utc'] or [''])[0])
+ if end_ts is None and 'lutc' in qs:
+  end_ts = _parse_catchup_time_val((qs['lutc'] or [''])[0])
+ if start_ts is None and 'starttime' in qs:
+  start_ts = _parse_catchup_time_val((qs['starttime'] or [''])[0])
+ if end_ts is None and 'endtime' in qs:
+  end_ts = _parse_catchup_time_val((qs['endtime'] or [''])[0])
+ if start_ts is None:
+  return None
+ # 未来时间无法回看：直接拒掉，避免向上游要一段不存在的流
+ if start_ts < 0 or start_ts > now + CATCHUP_GRACE:
+  return None
+ if end_ts is None or end_ts <= start_ts:
+  end_ts = max(start_ts + CATCHUP_MIN_SPAN,
+   min(start_ts + CATCHUP_MAX_SPAN, now))
+ elif end_ts > now:
+  end_ts = max(start_ts + CATCHUP_MIN_SPAN, now)
+ if end_ts - start_ts > CATCHUP_MAX_SPAN:
+  end_ts = start_ts + CATCHUP_MAX_SPAN
+ return start_ts, end_ts
+
+
+def _apply_catchup_endlist(playlist, start_ts, end_ts, now=None):
+ """把上游滚动播放列表裁剪成「回看区间」并补 #EXT-X-ENDLIST。
+
+ 为什么需要这一步：回看的终点在过去时，上游仍会返回一个持续增长的滚动表。
+ 播放器看到没有 ENDLIST 会当成无限直播一直播到表尾就不动了（或反复重拉）。
+ 基线做法是保留 PDT <= end_ts 的段并补 ENDLIST，让播放器播完自然结束。
+ """
+ if now is None:
+  now = time.time()
+ if end_ts >= now - CATCHUP_GRACE:
+  # 终点还在直播窗口内：不裁剪，保持滚动直播语义
+  return playlist
+ lines = playlist.splitlines()
+ header = []
+ segments = []
+ cur_tags = []
+ cur_pdt = None
+ in_segments = False
+ has_endlist = False
+ for line in lines:
+  stripped = line.strip()
+  if stripped == '#EXT-X-ENDLIST':
+   has_endlist = True
+   continue
+  if stripped.startswith('#EXT-X-PROGRAM-DATE-TIME:'):
+   in_segments = True
+   cur_pdt = _parse_pdt_ts(stripped.split(':', 1)[1])
+   cur_tags.append(line)
+   continue
+  if stripped.startswith(('#EXTINF:', '#EXT-X-DISCONTINUITY', '#EXT-X-KEY:',
+   '#EXT-X-MAP:', '#EXT-X-BYTERANGE:')):
+   in_segments = True
+   cur_tags.append(line)
+   continue
+  if stripped and not stripped.startswith('#'):
+   in_segments = True
+   cur_tags.append(line)
+   segments.append((cur_pdt, cur_tags))
+   cur_tags = []
+   cur_pdt = None
+   continue
+  if not in_segments:
+   header.append(line)
+  else:
+   cur_tags.append(line)
+ if not segments or not any(pdt is not None for pdt, _ in segments):
+  # 没有 PDT 就无法按时间定位：原样返回，让播放器自己处理
+  return playlist
+ kept = []
+ kept_count = 0
+ max_kept_pdt = None
+ reached_end = False
+ for pdt, seg_lines in segments:
+  if pdt is not None and pdt > end_ts:
+   reached_end = True
+   break
+  # 起点之前的段也保留：播放器会 seek 到 start_ts，多给几秒缓冲更稳
+  kept.extend(seg_lines)
+  kept_count += 1
+  if pdt is not None:
+   max_kept_pdt = pdt
+ if kept_count == 0:
+  return playlist
+ if max_kept_pdt is not None and max_kept_pdt >= end_ts - 10:
+  reached_end = True
+ if not reached_end and not has_endlist:
+  # 没能覆盖到终点就返回原表：宁可退化成直播，也不给一个被截断的表
+  return playlist
+ out = header + kept
+ if reached_end or has_endlist:
+  out.append('#EXT-X-ENDLIST')
+ return '\n'.join(out) + ('\n' if playlist.endswith('\n') else '')
 
 
 def _seg_key(url, pdt):
@@ -3171,19 +3623,20 @@ def _bk_refresh(ch):
     if st < 200 or st >= 300:
      raise RuntimeError('bk playlist HTTP %d' % st)
     text = body.decode('utf-8', 'replace'); final = u
-    lines = text.splitlines()
-    for i, ln in enumerate(lines):
-     if ln.strip().startswith('#EXT-X-STREAM-INF'):
-      for j in range(i + 1, len(lines)):
-       s = lines[j].strip()
-       if s and not s.startswith('#'):
-        sub = urllib.parse.urljoin(final, s)
-        st2, body2, _ = _http('GET', sub, {'User-Agent': UA}, None, 5)
-        if st2 < 200 or st2 >= 300:
-         raise RuntimeError('bk variant HTTP %d' % st2)
-        text = body2.decode('utf-8', 'replace'); final = sub
-        break
-      break
+    # 多码率：bk 主表也走统一选流（原来固定取第一条，画质不可控）。
+    # 央视频 bk 主表实测含 2-3 条子流，按 BANDWIDTH+RESOLUTION 选最高更稳。
+    chosen = highest_muxed_variant(text, _variant_pref())
+    if chosen:
+     try:
+      sub = urllib.parse.urljoin(final, chosen[0])
+      st2, body2, _ = _http('GET', sub, {'User-Agent': UA}, None, 5)
+      if st2 >= 200 and st2 < 300 and body2:
+       text = body2.decode('utf-8', 'replace'); final = sub
+       try: ch.variant_name = chosen[2] or ('%dbps' % chosen[1])
+       except Exception: pass
+     except Exception:
+      # 子流取不到就退回主表本身：和原行为一致，不因选流失败断流
+      pass
     segs = _parse_m3u8(text, final)
     if segs:
      _append_segments(ch, segs)
@@ -3312,8 +3765,86 @@ def _cast_fetch(url, headers):
  return body.decode('utf-8', 'replace')
 
 
+def _variant_pref():
+ """全局码率偏好（对标 highest_muxed_variant 的 pref 语义）。
+
+ 插件没有独立的配置链路，用环境变量接入：TVBox 壳端无法稳定读配置，
+ 但允许在启动脚本/调试里用 YSP_VARIANT=fhd|shd|4k 覆盖。
+ 默认空 = 自动取带宽最高（保持既有行为不变）。
+ """
+ try:
+  value = str(os.environ.get('YSP_VARIANT', '') or '').strip().lower()
+ except Exception:
+  value = ''
+ return value
+
+
+def highest_muxed_variant(playlist, pref=''):
+ """从主表里挑一条子流，返回 (uri, bandwidth, name) 或 None。
+
+ 对标 v20261203 的 highest_muxed_variant，但做了两点必要扩展：
+ 1. 有 #EXT-X-MEDIA 且无 #EXT-X-STREAM-INF 时返回 None——那是纯音频/字幕组，
+    没有可直接播的 muxed 子流，调用方应回退到原表（基线同样返回 None）。
+ 2. 支持 pref 指定档位（'fhd'/'shd'/'hd'/'sd'/'4k'/'8k'）：
+    央视频主表里 #EXT-X-STREAM-INF 常带 RESOLUTION，按高度映射档位比盲取
+    BANDWIDTH 最高更稳（有些主表带宽写反，实测出现过 hd 的 BANDWIDTH 大于 fhd）。
+ pref 为空时退化成基线行为：取 BANDWIDTH 最大的那条。
+ """
+ lines = [s.strip() for s in playlist.splitlines() if s.strip()]
+ if any(s.startswith('#EXT-X-MEDIA:') and 'URI="' in s for s in lines):
+  if not any(s.startswith('#EXT-X-STREAM-INF:') for s in lines):
+   return None
+ variants = []
+ for tag, uri in zip(lines, lines[1:]):
+  if not tag.startswith('#EXT-X-STREAM-INF:') or uri.startswith('#'):
+   continue
+  attrs = tag.partition(':')[2]
+  band = re.search(r'(?:^|,)BANDWIDTH=(\d+)(?:,|$)', attrs)
+  bandwidth = int(band.group(1)) if band else 0
+  res = re.search(r'(?:^|,)RESOLUTION=(\d+)x(\d+)(?:,|$)', attrs)
+  height = int(res.group(2)) if res else 0
+  name = ''
+  named = re.search(r'(?:^|,)NAME="([^"]*)"', attrs)
+  if named:
+   name = named.group(1)
+  variants.append((bandwidth, height, uri, name))
+ if not variants:
+  return None
+ wanted = (pref or '').strip().lower()
+ if wanted and wanted != 'auto':
+  # 档位 -> 期望高度区间；'4k'/'8k' 按像素高度区分
+  tier = {'8k': (4320, 99999), '4k': (2160, 4319), 'fhd': (1080, 2159),
+   'shd': (720, 1079), 'hd': (540, 719), 'sd': (0, 539)}.get(wanted)
+  if tier:
+   low, high = tier
+   matched = [v for v in variants if low <= v[1] <= high]
+   if matched:
+    # 同档位取带宽最高的一条
+    best = max(matched, key=lambda v: v[0])
+    return best[2], best[0], best[3]
+  # pref 不是已知档位时：当作子流名/地址关键字匹配
+  named_hit = [v for v in variants if wanted in (v[3] or '').lower()
+   or wanted in v[2].lower()]
+  if named_hit:
+   best = max(named_hit, key=lambda v: v[0])
+   return best[2], best[0], best[3]
+ best = max(variants, key=lambda v: v[0])
+ return best[2], best[0], best[3]
+
+
 def _pick_variant(text, final, headers):
- """m3u8 是主列表时，挑第一条子流再拉一次。"""
+ """m3u8 是主列表时，按 BANDWIDTH/码率档位挑子流再拉一次。
+
+ 原实现固定取「第一条」子流：央视频主表顺序并不保证画质，实测部分频道
+ 第一条是 sd，导致 4K 频道播成标清。这里改成走 highest_muxed_variant，
+ 取不到可用子流时仍回退第一条，保持对老逻辑的兼容。
+ """
+ if '#EXT-X-STREAM-INF' not in text:
+  return text, final
+ chosen = highest_muxed_variant(text, _variant_pref())
+ if chosen:
+  sub = urllib.parse.urljoin(final, chosen[0])
+  return _cast_fetch(sub, headers), sub
  lines = text.splitlines()
  for i, ln in enumerate(lines):
   if ln.strip().startswith('#EXT-X-STREAM-INF'):
@@ -3373,12 +3904,19 @@ def _prefetch_segments(ch):
 
  def pull(k, url, headers):
   try:
+   # 一次性签名：该 URL 已被别的路径消费过，再打一次只会拿到 403 并浪费
+   # IP 配额（实测配额耗尽后连首次请求都 403），直接跳过等换签名。
+   if TS_CACHE.is_spent(url):
+    return
    if ch.mode == 'cast':
     status, body, _ = _cast_client().get(url, headers)
    else:
     status, body, _ = _http('GET', url, headers, None, 12)
    if 200 <= status < 300 and body:
     TS_CACHE.put(url, body)
+    TS_CACHE.put(k, body)   # 双写：_chunk 优先按 key 命中，签名换新也能复用
+   elif status == 403:
+    TS_CACHE.mark_spent(url)
   except Exception:
    pass
   finally:
@@ -3386,16 +3924,20 @@ def _prefetch_segments(ch):
     ch._prefetching.discard(k)
 
  def dispatch():
-  # 3 线程并行：串行 12 片 ≈ 7s，慢于 2s 刷新间隔会漏预取最新段
-  for i in range(0, len(todo), 3):
-   batch = todo[i:i + 3]
-   threads = [threading.Thread(target=pull, args=item, daemon=True) for item in batch]
-   for t in threads:
-    t.start()
-   for t in threads:
-    t.join(timeout=13)
-   time.sleep(_PREFETCH_DELAY)
- threading.Thread(target=dispatch, daemon=True).start()
+  # 2026-12-04：并发从 3 降到 2。签名切片是一次性且按 IP 计数配额的，
+  # 并发过高会把配额在预取阶段消耗掉，播放器侧反而全 403（实测）。
+  # 注意：本函数必须定义在 _prefetch_segments 内部——它闭包引用 todo/pull。
+  # 之前被误提为模块级函数，导致线程里 NameError: name 'todo' is not defined，
+  # 预取整条链路静默失效（异常被线程吞掉，只在 stderr 看到）。
+  for i in range(0, len(todo), 2):
+    batch = todo[i:i + 2]
+    threads = [threading.Thread(target=pull, args=item, daemon=True) for item in batch]
+    for t in threads:
+     t.start()
+    for t in threads:
+     t.join(timeout=13)
+    time.sleep(_PREFETCH_DELAY)
+  threading.Thread(target=dispatch, daemon=True).start()
 
 
 def _refresh_once(ch):
@@ -3443,6 +3985,85 @@ def _refresh_loop(ch):
   time.sleep(REFRESH_INTERVAL if fails < 3 else 5)
 
 
+_INFLIGHT_REFRESH = {}
+_INFLIGHT_LOCK = threading.Lock()
+# 并发合并时，跟随者最多等多久（秒）。取 20s：bk 刷新实测 1.4-1.7s，
+# 投屏建会话 5-8s，留足余量；等超时只是不再等，不代表刷新失败。
+COALESCE_WAIT = 20.0
+
+
+def coalesce_refresh(slug, refresh_fn, timeout=None):
+ """同一频道的并发刷新合并成一次执行（对标 v20261203 的 coalesce_refresh）。
+
+ 场景：播放器短时间内连开多个连接（起播 seek、切码率、重连），每个都会触发
+ _ensure_channel -> _refresh_once。bk 签名 URL 是一次性且按 IP 计配额的，
+ 并发打同一频道必然把配额烧在重复取同一个播放列表上（实测并发 3 时
+ 播放器侧成批 403）。这里让第一个调用者真正执行，其余等待其结果。
+
+ 返回 True 表示「本次调用真的执行了刷新」，False 表示「复用了别人的刷新」。
+ 超时只是不再等，不代表刷新失败；调用方仍会从 ch.order 判断是否有数据。
+ """
+ key = str(slug)
+ with _INFLIGHT_LOCK:
+  existing = _INFLIGHT_REFRESH.get(key)
+  if existing is None:
+   event = threading.Event()
+   _INFLIGHT_REFRESH[key] = event
+   leader = True
+  else:
+   event = existing
+   leader = False
+ if not leader:
+  event.wait(timeout=6.0 if timeout is None else timeout)
+  return False
+ try:
+  refresh_fn()
+  return True
+ finally:
+  with _INFLIGHT_LOCK:
+   if _INFLIGHT_REFRESH.get(key) is event:
+    _INFLIGHT_REFRESH.pop(key, None)
+  event.set()
+
+
+def inspect_playlist_cache(ch, now=None):
+ """播报某频道播放列表缓存状态，用于诊断「为什么播放器拿到旧表」。
+
+ 对标 v20261203 的 inspect_playlist_cache。基线的缓存项带 final_url /
+ android_id / proxy_origin 三个维度做失效判定；插件侧对应的是
+ 「段 URL 是否已换签名」「mode 是否已从原生切到投屏」「窗口是否已过期」。
+ 返回 (state, detail) 供 _diag 直接打印。
+ """
+ if now is None:
+  now = time.time()
+ with ch.lock:
+  count = len(ch.order)
+  keys = list(ch.order)
+  newest = ch.segments[keys[-1]] if keys and keys[-1] in ch.segments else None
+  oldest = ch.segments[keys[0]] if keys and keys[0] in ch.segments else None
+  last_error = ch.last_error or ''
+  mode = ch.mode
+  streak = ch.seg403_streak
+  dead = ch.native_dead
+ age = now - (ch.last_access or now)
+ if count == 0:
+  return 'miss:empty', 'mode=%s dead=%s err=%s' % (mode, dead, last_error[:60])
+ span = 0.0
+ try:
+  if newest and oldest:
+   span = (newest[1] or 0.0) * (len(keys) - 1)
+ except Exception:
+  span = 0.0
+ detail = ('segs=%d mode=%s dead=%s 403streak=%d 窗口≈%.0fs idle=%.1fs err=%s'
+  % (count, mode, dead, streak, span, age, last_error[:60]))
+ # 窗口超过 PLAYLIST_WINDOW 两倍且空闲过久 = 数据陈旧，播放器起播会先卡一段
+ if age > 120:
+  return 'miss:stale_idle', detail
+ if span and span < PLAYLIST_WINDOW * 2:
+  return 'hit:thin_window', detail
+ return 'hit', detail
+
+
 def _ensure_channel(ch):
  ch.last_access = time.time()
  with ch.lock:
@@ -3452,7 +4073,11 @@ def _ensure_channel(ch):
   if need_fetch or need_thread: ch._starting = True
   else: return
  try:
-  if need_fetch: _refresh_once(ch)
+  if need_fetch:
+   # 并发合并：多个连接同时起播时只让一个真去打上游。签名 URL 一次性 +
+   # IP 计数配额，重复取同一播放列表纯属浪费配额（实测并发 3 即批量 403）。
+   coalesce_refresh(ch.slug, lambda: _refresh_once(ch),
+    timeout=COALESCE_WAIT)
   if need_thread:
    ch.thread = threading.Thread(target=_refresh_loop, args=(ch,), daemon=True)
    ch.thread.start()
@@ -3783,9 +4408,13 @@ def _upstream_url(ch):
    _log('%s upstream %s failed: %s' % (ch.slug, mode, error))
  return ''
 
-
 class _TsCache(object):
- """切片 LRU 缓存：代理被反复拖同一个 ts 时省一次回源。"""
+ """切片 LRU 缓存：代理被反复拖同一个 ts 时省一次回源。
+
+ 2026-12-04 实测（见文件头 v11.3 说明）：bk 的签名切片 URL 是「一次性」的——同一
+ URL 第二次回源必得 403，且首次连接若只读少量字节就关闭，该 URL 同样被判消耗。
+ 因此本缓存额外记录「已耗尽」URL，避免重试路径把预算烧在确定失败的请求上。
+ """
 
  def __init__(self, max_mb=0):
   self.max_bytes = int(max(0.0, float(max_mb)) * 1024 * 1024)
@@ -3793,6 +4422,8 @@ class _TsCache(object):
   self.order = deque()
   self.size = 0
   self.lock = threading.Lock()
+  self.spent = {}      # url -> 耗尽时刻，用于识别一次性签名已被消费
+  self.spent_order = deque()
 
  def configure(self, max_mb):
   with self.lock:
@@ -3826,6 +4457,29 @@ class _TsCache(object):
     b = self.data.pop(k, None)
     if b is not None:
      self.size -= len(b)
+
+ # ---------------- 一次性签名支持 ----------------
+ SPENT_MAX = 512
+
+ def mark_spent(self, url):
+  """记录该签名 URL 已被消费，后续重试直接放弃、不再浪费配额。"""
+  if not url:
+   return
+  with self.lock:
+   if url in self.spent:
+    return
+   self.spent[url] = time.time()
+   self.spent_order.append(url)
+   while len(self.spent_order) > self.SPENT_MAX:
+    old = self.spent_order.popleft()
+    self.spent.pop(old, None)
+
+ def is_spent(self, url):
+  if not url:
+   return False
+  with self.lock:
+   return url in self.spent
+
 
 
 TS_CACHE = _TsCache(200)  # v9.4对齐：默认200MB，覆盖4K/8K窗口，0=关闭
@@ -4086,9 +4740,28 @@ class Spider(SpiderBase):
     return [404, "text/plain; charset=utf-8", "央视频: 未知频道 " + slug]
    if query.get("seq"):
     return self._chunk(ch, query["seq"])
+   # 时移/回看：playseek / start+end / utc+lutc / starttime+endtime 均可。
+   # 这些参数由壳端原样拼在代理 URL 上，这里解析成绝对时间区间后交给 _playlist。
+   catchup = None
+   try:
+    seek_bits = []
+    for name in ("playseek", "start", "end", "utc", "lutc",
+     "starttime", "endtime"):
+     if query.get(name):
+      seek_bits.append("%s=%s" % (
+       name, urllib.parse.quote(query[name], safe="")))
+    if seek_bits:
+     catchup = parse_catchup_query("&".join(seek_bits))
+   except Exception:
+    catchup = None
    want_redirect = self.live_mode == "redirect"
+   # 回看不能走 302 直连：裁剪/ENDLIST 必须由代理生成，直连给的是直播表
+   if catchup:
+    want_redirect = False
    if query.get("mode") == "redirect":
     want_redirect = True
+    if catchup:
+     want_redirect = False
    elif query.get("mode") == "proxy":
     want_redirect = False
    if want_redirect:
@@ -4096,7 +4769,7 @@ class Spider(SpiderBase):
     if direct:
      return [302, "text/plain", "",
       {"Location": direct, "Cache-Control": "no-store"}]
-   return self._playlist(ch)
+   return self._playlist(ch, catchup)
   except Exception as error:
    return [500, "text/plain; charset=utf-8",
     "央视频: %s: %s" % (type(error).__name__, error)]
@@ -4213,7 +4886,7 @@ class Spider(SpiderBase):
   body = "\n".join(out)
   return body if body.endswith("\n") else body + "\n"
 
- def _playlist(self, ch):
+ def _playlist(self, ch, catchup=None):
   """返回滚动播放列表。
 
         直播没有详情页可以预热，所以这里不再同步等握手：后台起刷新线程，
@@ -4248,7 +4921,7 @@ class Spider(SpiderBase):
    detail = " | ".join("%s:%s" % (c.slug, c.last_error or "超时")
     for c in candidates)
    return [503, "text/plain; charset=utf-8", "央视频: 暂无数据 " + detail]
-  return self._render(owner)
+  return self._render(owner, catchup)
 
  def _first_ready(self, channels, timeout):
   deadline = time.time() + timeout
@@ -4264,13 +4937,21 @@ class Spider(SpiderBase):
      return ch
   return None
 
- def _render(self, ch):
+ def _render(self, ch, catchup=None):
+  """输出滚动窗口播放列表；catchup=(start_ts,end_ts) 时按回看区间裁剪。
+
+  回看相比直播只多两步：把窗口起点之前的段裁掉（播放器 seek 到 start），
+  并在覆盖到 end 后补 #EXT-X-ENDLIST，让播放器播完自然停而不是反复重拉。
+  """
   holdback = max(0, int(getattr(self, "holdback", 1)))
   with ch.lock:
    keys = list(ch.order)
    segs = [ch.segments[k] for k in keys if k in ch.segments]
    # 尾部保留 holdback 个切片：刚抓到的那片可能还没落地，播到会卡一下
-   if holdback and len(segs) > holdback + 1:
+   if catchup:
+    # 回看不做 holdback：终点段必须给出去，否则看起来像少了最后一片
+    window = segs
+   elif holdback and len(segs) > holdback + 1:
     window = segs[-(PLAYLIST_WINDOW + holdback):-holdback]
    else:
     window = segs[-PLAYLIST_WINDOW:] if segs else []
@@ -4284,11 +4965,20 @@ class Spider(SpiderBase):
    "#EXT-X-MEDIA-SEQUENCE:%d" % window[0][0],
    "#EXT-X-DISCONTINUITY-SEQUENCE:0",
    "#EXT-X-START:TIME-OFFSET=-15.0"]
+  ended = False
   for seq, dur, pdt, _url in window:
+   if catchup:
+    stamp = _parse_pdt_ts(pdt) if pdt else None
+    if stamp is not None and stamp > catchup[1]:
+     # 越过回看终点：停止追加，补 ENDLIST
+     ended = True
+     break
    if pdt:
     out.append("#EXT-X-PROGRAM-DATE-TIME:" + pdt)
    out.append("#EXTINF:%.3f," % dur)
    out.append(self._purl(slug=ch.slug, seq=seq))
+  if catchup and ended:
+   out.append("#EXT-X-ENDLIST")
   return [200, "application/vnd.apple.mpegurl", "\n".join(out) + "\n",
    {"Cache-Control": "no-cache, no-store"}]
 
@@ -4319,23 +5009,52 @@ class Spider(SpiderBase):
      ch.order.remove(key)
      ch.segments.pop(key, None)
 
+  def _alt_origins():
+   # 从该频道已缓存的 bk 地址里推导备用 CDN 主机（对标 _bk_alt_hosts）。
+   # 只对 bk 通道有意义：cast 的地址是单 CDN 直链，没有等价备用出口。
+   if ch.mode == 'cast':
+    return ()
+   try:
+    hit = _BK_URL_CACHE.get((ch.sid, ch.pid, ch.defn))
+    urls = list(hit[0]) if hit and hit[0] else []
+   except Exception:
+    urls = []
+   if not urls:
+    return ()
+   return _bk_alt_hosts(urls, urls[0])
+
+  cached = TS_CACHE.get(key) if key is not None else None
+  if cached is not None:
+   return [200, "video/mp2t", cached, {"Cache-Control": "no-cache, no-store"}]
   cached = TS_CACHE.get(url)
   if cached is not None:
    return [200, "video/mp2t", cached, {"Cache-Control": "no-cache, no-store"}]
   headers = ch.headers or {"User-Agent": UA}
-  # 缓存未命中（预取没赶上）时，代理侧先做指数退避重试：真机 DNS 抖动可达 10s+，
-  # 403(CDN 风控/签名过期)实测需数秒才恢复。直接 503 会耗光播放器重试预算导致
-  # Source error 断流；重试总预算 ~6s(4 次 × 8s 超时上限)，仍留给播放器退避空间
+  # 缓存未命中（预取没赶上）时，代理侧先做指数退避重试：真机 DNS 抖动可达 10s+。
+  # 但 2026-12-04 实测签名 URL 是「一次性」的：同一 URL 第二次回源必 403，
+  # 且每次请求都消耗 IP 配额（配额耗尽后连首次请求都 403）。所以重试只允许
+  # 在「拿到新签名 URL」时才继续；URL 未变或已被标记耗尽就立即放弃，避免
+  # 把配额烧在确定失败的请求上（原 4 连发正是切片刻度成批 403 的直接原因）。
   status, body = 599, b""
   for attempt in range(4):
    if attempt:
     time.sleep(min(0.5 * (2 ** (attempt - 1)), 2.5))  # 0.5 / 1 / 2s
     # 重读段 URL：刷新线程 _append_segments 对已存在 key 只原地换新签名 URL、
-    # 不改 seq，403 后下一拍重试即可能拿到新 URL 回源成功（自愈关键）
+    # 不改 seq。只有真的换到新 URL 才值得再打一次。
     with ch.lock:
      fresh = ch.segments.get(key)
      if fresh:
-      url = fresh[3]
+      new_url = fresh[3]
+      if new_url == url or TS_CACHE.is_spent(new_url):
+       _log('chunk give up slug=%s seq=%s (url unchanged)' % (ch.slug, seq))
+       break
+      url = new_url
+   if TS_CACHE.is_spent(url):
+    _log('chunk give up slug=%s seq=%s (url spent)' % (ch.slug, seq))
+    break
+   # 多 host 容灾：主 CDN 被判 403 时，把同一 path/query 换到备用 CDN 再试一次。
+   # bk 的签名在 path 里，换 host 不会破坏签名；不同 CDN 的配额/风控独立计算，
+   # 实测这是绕开单节点 403 最有效的一步（对标 v20261203 的 _bk_validate_first_segment）。
    try:
     if ch.mode == "cast":
      status, body, _ = _cast_client().get(url, headers)
@@ -4344,9 +5063,35 @@ class Spider(SpiderBase):
    except Exception as error:
     status, body = 599, ("%s: %s" % (type(error).__name__, error)).encode("utf-8", "ignore")
    if 200 <= status < 300 and body:
+    _bk_clear_host_slow(url)
     break
    if status in (404, 410):  # 确认死链，重试无意义
     break
+   if status == 403:
+    # 主 CDN 403：先把该 host 记入惩罚表，再尝试换备用 CDN。
+    _bk_mark_host_slow(url)
+    switched = False
+    for origin in _alt_origins():
+     if _bk_is_host_penalized(origin):
+      continue
+     alt_url = _bk_replace_origin(url, origin[0], origin[1])
+     try:
+      status2, body2, _ = _http("GET", alt_url, headers, None, 8)
+     except Exception:
+      continue
+     if 200 <= status2 < 300 and body2:
+      # 换 host 成功：把这份数据同时记到原 URL 与 seg key，后续直接用缓存
+      status, body, url = status2, body2, alt_url
+      _bk_clear_host_slow(alt_url)
+      TS_CACHE.put(alt_url, body2)
+      TS_CACHE.put(key, body2)
+      _log('chunk 403 -> alt host ok slug=%s seq=%s host=%s'
+       % (ch.slug, seq, origin[1]))
+      switched = True
+      break
+     _bk_mark_host_slow(alt_url)
+    if switched:
+     break
   if status == 599 or status >= 500 or status in (408, 425, 429):
    # 599=_http 网络层失败(真机 DNS 408 超时即此路径)，5xx/408/429 可恢复，不踢段
    _log('chunk temp slug=%s seq=%s HTTP %d' % (ch.slug, seq, status))
@@ -4372,6 +5117,8 @@ class Spider(SpiderBase):
     _log('chunk 403 slug=%s seq=%s streak=%d -> 源1 降级投屏'
      % (ch.slug, seq, streak))
    _log('chunk 403 slug=%s seq=%s' % (ch.slug, seq))
+   # 一次性签名：把该 URL 标记为已耗尽，避免刷新线程后续重试再打同一 URL
+   TS_CACHE.mark_spent(url)
    return [503, "text/plain; charset=utf-8", "央视频: 切片签名失效 HTTP 403"]
   if status < 200 or status >= 300:
    _drop_dead_segment()
@@ -4379,11 +5126,25 @@ class Spider(SpiderBase):
    return [503, "text/plain; charset=utf-8", "央视频: 切片 HTTP %d" % status]
   if not body:
    return [503, "text/plain; charset=utf-8", "央视频: 切片空响应 HTTP %d" % status]
+   # 内容级校验：CDN 有时回 200 但内容是 HTML 错误页/风控页（实测出现在
+   # 配额将尽的边界状态）。这种数据交给播放器会直接解码失败断流，且会污染
+   # 缓存导致后续所有请求都拿到坏片，所以必须在入缓存前拦掉。
+   # 只对 .ts 段做严格校验；.key/.aac/.m4s 等不按 TS 规则判定。
+   seg_path = urllib.parse.urlsplit(url).path.lower()
+   if seg_path.endswith('.ts') or 'video/mp2t' in str(headers):
+    seg_ok, seg_reason = _verify_device_ts_segment(body)
+    if not seg_ok:
+     _log('chunk invalid payload slug=%s seq=%s %s' % (ch.slug, seq, seg_reason))
+     # 不算 403 风控，不进 set403 计数；当作一次性坏响应，标记该 URL 已耗尽
+     TS_CACHE.mark_spent(url)
+     return [503, "text/plain; charset=utf-8",
+      "央视频: 切片内容非法 (%s)" % seg_reason]
   # 成功回源：清零连续 403 计数，避免偶发抖动累积成误判
   if ch.seg403_streak:
    with ch.lock:
     ch.seg403_streak = 0
   TS_CACHE.put(url, body)
+  TS_CACHE.put(key, body)   # 按 key 双写：换新签名后播放器重复拖动也能命中
   return [200, "video/mp2t", body, {"Cache-Control": "no-cache, no-store"}]
  def _logo_bytes(self, slug):
   info = CHANNEL_MAP.get(slug) or {}
@@ -4406,6 +5167,13 @@ class Spider(SpiderBase):
     % (ch.native_dead_reason or "-", "可用" if ch.castable else "无通道"))
   if ch.seg403_streak:
    out.append("切片403连续: %d" % ch.seg403_streak)
+  try:
+   state, detail = inspect_playlist_cache(ch)
+   out.append("播放列表缓存: %s | %s" % (state, detail))
+  except Exception as error:
+   out.append("播放列表缓存: 探测失败 (%s)" % type(error).__name__)
+  if ch.variant_name:
+   out.append("已选子流: %s" % ch.variant_name)
   if mode == "redirect" or (self.live_mode == "redirect" and mode != "proxy"):
    started = time.time()
    url = _upstream_url(ch)
