@@ -35,6 +35,7 @@ ext 可选：
 
 排错：浏览器打开 代理地址?type=diag
       加 &slug=cctv1 会当场拉一次流（&mode=redirect 则测直连取址）
+      源1 失效时 diag 会打印「源1 状态」与 DEAD(源1|无投屏) 标记
 代理附加类型（点播/外部流可复用）：
       ?type=m3u8&url=<上游m3u8>[&referer=...]  拉上游 m3u8（主表自动展开子流），
         把段/密钥 URI 全部改写为本代理地址，避免播放器以本地代理为基准解析相对路径 404
@@ -63,6 +64,24 @@ v11.2 适配说明（相对 ysp-live v9.5 基线的增量）：
   单次 refresh 拖到 28s+
 - 刻意未移植：LiveTimeline(本源自有 seq 单调计数 + SWR 兜底已覆盖同样目标)、
   relay 令牌/分片中继、ffmpeg/ysp-engine.js 伴生引擎（爬虫上下文无 subprocess/端口）
+
+2026-12-04 源1 全网失效后的自适应（相对 v11.2 的增量）：
+- jce 25312 实测全频道回 {0:0, 1:'', 2:''}（err=0 但 url 空），且与时间窗
+  参数无关（-300~0 / -120~+900 / -30~+30 实测一致），用本源 _wrap 与
+  docs/ysp-live-v20261124.py 的 _wrap 两套独立报文规格结果相同 → 判定为接口
+  整体降级，新增 JceUnavailable 与之对齐，不再混进 RuntimeError
+- bk 的 m3u8 仍 200，但里面每条 .ts 被 CDN(Tengine) 回 403 Forbidden，
+  与 UA/Referer/cookie/请求主机的任意组合无关、4 次重试全 403 → 这是链路级
+  封锁而非「签名过期」，用连续 403 计数（SEG_403_STREAK_LIMIT=3）识别
+- 降级策略：源1 判定不可播后按频道能力分流——
+  有投屏 live_id 的央视系列切 cast（实测 4K 高码，切片 200）；
+  卫视/地方/CETV 无 live_id，标记 DEAD(无投屏) 并快速失败，
+  不再空等 cast_wait（实测 zjws 从 36s 降到 1.3s）
+- 冷启动优化：首拍 jce+bk 都失败即刻判死（不再等第二拍），并把等待预算从
+  wait 切到 cast_wait，首帧从 10.1s 降到 ~7s（剩余耗时是投屏建会话本身）
+- 降级状态 30 分钟自动解除复检（NATIVE_RETRY_TTL），防止上游恢复后被永久拉黑
+- 诊断：?type=diag 增列「源1 状态 / 切片403连续 / DEAD(源1|无投屏)」
+
 """
 
 import base64, gzip, hashlib, hmac as _hmac, http.cookiejar, json, os, random, re, socket, struct, threading, time
@@ -111,6 +130,14 @@ HTTP_TIMEOUT = 12
 LINK_IDLE_TIMEOUT = 15.0
 BK_URL_TTL = 300
 ZAP_DEBOUNCE = 10.0
+
+# ---- 源1 降级 ----
+# 实测 2026-12-04：jce 25312 全频道回 err=0 + 空 url；bk 的 m3u8 仍 200，
+# 但里面每条 .ts 被 Tengine 直接 403（与 UA/Referer/cookie 组合无关）。
+# 连续 3 片 403 就判链路级封锁，退投屏通道；30 分钟后复检一次给上游恢复留口。
+SEG_403_STREAK_LIMIT = 3
+ZERO_STREAK_LIMIT = 2
+NATIVE_RETRY_TTL = 1800.0
 
 # 壳端(FongMi 5.1.6 / VodPlus 1.2.1)的 Proxy.createResponse 直接拿 status 做
 # NanoHTTPD Status.lookup()，lookup 不认识的码(如 502/599)返回 null，
@@ -298,6 +325,18 @@ class DeadHostError(RuntimeError):
  pass
 
 
+class JceUnavailable(RuntimeError):
+ """jce 25312 回 err=0 但 url 为空：通道整体降级。
+
+ 2026-12-04 实测：所有频道、任意时间窗（-300~0 / -120~+900 / -30~+30 等）
+ 都返回 {0:0, 1:'', 2:''}，用两套独立实现的报文规格（本源 _wrap 与
+ docs/ysp-live-v20261124.py 的 _wrap）结果一致，所以这不是报文构造问题，
+ 是接口本身不再下发地址。必须和 DeadHostError / RateLimitedError 区分开：
+ 它既不是死链也不是限流，重试同一路没有意义，只能换通道。
+ """
+ pass
+
+
 def jce_timeshift_url(pid, sid, start, end, stream='fhd'):
  w = W()
  w.string(pid, 0); w.string(sid, 1); w.long(start, 2); w.long(end, 3); w.string(stream, 4)
@@ -324,7 +363,9 @@ def jce_timeshift_url(pid, sid, start, end, stream='fhd'):
    raise RuntimeError('jce 版权受限: %s' % reason)
   raise RuntimeError(reason)
  url = m.get(2, '')
- if not url: raise RuntimeError('empty m3u8')
+ if not url:
+  # err=0 但 url 空 = 通道整体降级（不是报文错、不是限流）。见 JceUnavailable 注释。
+  raise JceUnavailable('jce 空地址 (err=0)')
  if 'liverecord.video.cloud.cctv.com' in url:
   raise DeadHostError('dead cdn host')
  return url
@@ -2985,6 +3026,17 @@ class _ChannelState:
   self.mode = mode
   self._starting = False
   self._prefetching = set()  # 正在/已经后台预取的段 key，防止重复回源
+  # ---- 通道降级状态 ----
+  # 2026-12-04 实测：jce 25312 全线空地址；bk 取到 m3u8 但全部切片被 CDN
+  # (Tengine) 判 403。两条「源1」路径都已不可播，投屏(高码)通道仍可用。
+  # 这里记录每个通道该退到哪一步，避免在死路上反复烧 12s 等待窗口。
+  self.native_dead = False   # True = 源1(jce+bk) 整体不可播
+  self.native_dead_at = 0.0  # 判定时刻，用于周期复检（上游可能恢复）
+  self.native_dead_reason = ''
+  self.castable = False      # 该频道是否有投屏 live_id（决定降级能否落 cast）
+  self.native_probe_at = 0.0 # 上次试探源1 的时刻
+  self.zero_streak = 0       # 连续「0 段」刷新次数，用于判定整条链路已废
+  self.seg403_streak = 0     # 连续切片 403 次数，用于识别 CDN 风控/签名失效
 
 
 CHANNEL_STATE = {}
@@ -3141,15 +3193,88 @@ def _bk_refresh(ch):
  raise RuntimeError(last_err or 'bk playlist failed')
 
 
+def _mark_native_dead(ch, reason):
+ """把通道标记为「源1 不可播」，下一次刷新起改走可用通道。
+
+ 只在整条原生路都试过之后调用：jce 空地址 + bk 切片 403 是两类不同的死法，
+ 单看任一条都不足以判定整条链路废掉（bk m3u8 仍 200，只是切片被拦）。
+
+ 降级目标必须是「真有投屏能力」的频道：
+ - 央视系列在 CAST_LIVE_IDS 里有 live_id，能落到 'cast' 走设备投屏（高码）；
+ - 卫视/地方/CETV 等没有 live_id，CAST.resolve 会抛
+   `CastError: channel has no cast id`，把它们也切到 cast 只会白等一个超时
+   （实测 zjws 空等 36s 后 503）。这类频道只能标记死掉并保留原生 mode，
+   让 _playlist 快速失败，不再消耗播放器的重试预算。
+
+ 同时顺手拉起投屏会话：降级发生在刷新线程里，此时若还没建过 session，
+ 下一次 _cast_refresh 会在原地同步建会话（实测 5-8s），播放器这一拍仍拿不到数据。
+ """
+ now = time.time()
+ can_cast = _has_cast(ch.slug)
+ with ch.lock:
+  if not ch.native_dead:
+   ch.native_dead = True
+   ch.native_dead_at = now
+   ch.native_dead_reason = str(reason)[:160]
+   ch.castable = can_cast
+   if can_cast:
+    ch.mode = 'cast'
+   need_prepare = can_cast
+  else:
+   need_prepare = False
+ if need_prepare:
+  try:
+   CAST.prepare()
+  except Exception as error:
+   _log('degrade prepare failed: %s' % error)
+ if not can_cast:
+  _log('%s 源1 不可播且无投屏通道，快速失败: %s' % (ch.slug, str(reason)[:80]))
+
+
+def _native_dead(ch):
+ """源1 是否已判定不可播；超过 NATIVE_RETRY_TTL 自动解除，给上游恢复留口。
+
+ 不能永久拉黑：cKey/CDN 侧的 403 常常是一次性风控，签名轮换后即可恢复；
+ 而 jce 空地址也可能只是当班节点故障。用 TTL 做周期复检，成本是一次请求。
+
+ 解除时必须把 mode 一并还原成原生通道（FORCE_BK 走 bk、其余走 jce），
+ 否则 mode 还停在 'cast'，_refresh_native 会继续直接投屏，永远试不到源1。
+ """
+ if not ch.native_dead:
+  return False
+ if time.time() - ch.native_dead_at >= NATIVE_RETRY_TTL:
+  with ch.lock:
+   ch.native_dead = False
+   ch.native_dead_reason = ''
+   ch.mode = 'bk' if ch.slug in FORCE_BK else 'jce'
+  _log('%s 源1 冷却到期，复检原生通道' % ch.slug)
+  return False
+ return True
+
+
+def _seg_403_is_global(ch):
+ """切片 403 是否已构成「整条 bk 链路不可播」。
+
+ 单次 403 是签名过期/CDN 抖动，靠 _chunk 里的重试 + 换签名自愈；
+ 连续多次、且跨段全部 403 才是链路级封锁（实测 Tengine 直接回
+ 403 Forbidden 页面，与请求头/Referer/cookie 无关）。
+ """
+ return ch.seg403_streak >= SEG_403_STREAK_LIMIT
+
+
 def _refresh_native(ch):
+ if ch.mode == 'cast':
+  return _cast_refresh(ch)
+ # 已判定源1 不可播：直接走投屏，不再烧一次 12s 的空窗
+ if _native_dead(ch):
+  return _cast_refresh(ch)
  if ch.mode == 'bk':
   try: return _bk_refresh(ch)
   except Exception as e:
-   # FORCE_BK 频道的 jce CDN 已确认是死链（DeadHostError），
-   # 再 fallback 只会白等 jce 超时后抛错，把单次 refresh 拖到 15s+
    if ch.slug in FORCE_BK: raise
-   # 限流/版权封锁同样不值得换源重试：bk 自己吐的错，jce 也会吐
    if _is_rate_limit(str(e)) or _is_rights_restricted(str(e)): raise
+   if isinstance(e, JceUnavailable):
+    raise
    ch.mode = 'jce'
    return _jce_refresh(ch)
  try:
@@ -3163,6 +3288,20 @@ def _refresh_native(ch):
   ch.mode = 'bk'
   _log('%s jce rate-limited, switch bk' % ch.slug)
   return _bk_refresh(ch)
+ except JceUnavailable as e:
+  # jce 空地址：换 bk 试一次。bk 若也不可播，本拍就已经把两条原生路都试完了，
+  # 给异常打上 both_failed 标记，_refresh_once 直接判死、不用再等第二拍
+  # （冷启动首帧从 10s 级降到单拍，播放器不再空等 self.wait）。
+  ch.mode = 'bk'
+  _log('%s jce 空地址, switch bk (%s)' % (ch.slug, e))
+  try:
+   return _bk_refresh(ch)
+  except Exception as err:
+   try:
+    err._ysp_both_failed = True
+   except Exception:
+    pass
+   raise
 
 
 def _cast_fetch(url, headers):
@@ -3265,11 +3404,26 @@ def _refresh_once(ch):
   ok = _cast_refresh(ch) if ch.mode == 'cast' else _refresh_native(ch)
   _log('refresh %s: ok=%s %.2fs segs=%d'
    % (ch.slug, ok, time.time() - t0, len(ch.order)))
+  if ok:
+   with ch.lock: ch.zero_streak = 0
   return ok
  except Exception as e:
   ch.last_error = ('%s: %s' % (type(e).__name__, e))[:120]
   _log('refresh %s: FAIL %.2fs %s'
    % (ch.slug, time.time() - t0, ch.last_error))
+  # 源1 连续取不到任何切片：jce 空地址 + bk 也拉不到 m3u8 是「链路整体废」，
+  # 和单次超时/限流不同。若本拍已经把 jce 与 bk 都试完（_ysp_both_failed），
+  # 立刻判死；否则连续 ZERO_STREAK_LIMIT 拍让位，避免播放器一直吃 503
+  # 直到退避耗尽（实测源1 全废时 _playlist 会等满 self.wait=12s）。
+  # 已经判死过（native_dead）就不再重复判定，否则每拍都刷一条同样的日志。
+  if ch.mode != 'cast' and not ch.native_dead and not isinstance(e, RateLimitedError):
+   with ch.lock: ch.zero_streak += 1
+   streak = ch.zero_streak
+   both = bool(getattr(e, '_ysp_both_failed', False))
+   if both or streak >= ZERO_STREAK_LIMIT:
+    _mark_native_dead(ch, '源1 无切片: %s' % (str(e)[:80]))
+    _log('refresh %s: 源1 不可播 (%s) -> 降级投屏'
+     % (ch.slug, '两路皆失败' if both else '连续 %d 拍' % streak))
   return False
  finally:
   # v9.0 stale-while-refresh：无论刷新成败都预取已在窗口中的段。
@@ -4064,6 +4218,12 @@ class Spider(SpiderBase):
 
         直播没有详情页可以预热，所以这里不再同步等握手：后台起刷新线程，
         最多等 self.wait 秒拿到首帧后就吐出滚动窗口（取不到就等代理线程补上）。
+
+        冷启动时源1 可能整条链都不可播（jce 空地址 / bk 切片 403）。为了不让
+        播放器白等满 self.wait，这里先做一次同步探测：第一拍就把 jce+bk 都判死，
+        随后按实际可用通道调整等待预算——
+        - 能落投屏(clip 有 live_id)：改按 cast_wait 等，投屏建会话本来就慢；
+        - 不能落投屏(卫视/地方/CETV)：立刻失败，别空耗 36s 换一个 503。
         """
   ch.last_access = time.time()
   candidates = [ch]
@@ -4071,7 +4231,18 @@ class Spider(SpiderBase):
    ready = bool(ch.order)
   if not ready:
    _start_channel(ch)
-  timeout = self.cast_wait if ch.mode == "cast" else self.wait
+   # 冷启动探测窗口：源1 两路都废时约 1-2s 就能判定，不必等满 self.wait
+   deadline = time.time() + min(4.0, self.wait)
+   while time.time() < deadline:
+    if ch.native_dead or ch.order:
+     break
+    time.sleep(0.1)
+  if ch.native_dead and not ch.castable and not ch.order:
+   # 源1 已废且无投屏通道：快速失败，交给壳端提示而不是让播放器干等
+   return [503, "text/plain; charset=utf-8",
+    "央视频: 该频道当前不可用（源1 失效且无投屏通道）%s"
+    % ((ch.native_dead_reason or "")[:80])]
+  timeout = self.cast_wait if (ch.mode == "cast" or ch.native_dead) else self.wait
   owner = self._first_ready(candidates, timeout)
   if owner is None:
    detail = " | ".join("%s:%s" % (c.slug, c.last_error or "超时")
@@ -4183,10 +4354,23 @@ class Spider(SpiderBase):
     "央视频: 切片暂时不可用 HTTP %d" % status]
   if status == 403:
    # 403=签名过期/CDN 风控：不踢段。ch.seq 单调递增，段被踢后该 seq 永不复现，
-   # 播放器持旧播放列表反复请求只会 chunk miss → 503 耗尽 → Source error 断流
-   # （真机日志实证：403-drop seq=15 → 4×chunk miss seq=15 → Source error 503）。
+   # 播放器持旧播放列表反复请求只会 chunk miss -> 503 耗尽 -> Source error 断流
+   # （真机日志实证：403-drop seq=15 -> 4×chunk miss seq=15 -> Source error 503）。
    # 保留段：刷新线程 _append_segments 每拍对同 key 原地换新签名 URL，上方重试
    # 循环重读 URL 自愈；仍 403 则回 503 交给播放器退避，窗口推进后自然淘汰
+   #
+   # 但 2026-12-04 实测到另一类 403：bk 链路下每条 .ts 都由 CDN(Tengine) 直接
+   # 回 403 Forbidden 页面，且与 UA/Referer/cookie 组合无关、4 次重试全 403。
+   # 这种不是「签名过期」，等窗口推进也不会好。用连续 403 计数识别：达阈值
+   # 就把整条源1 标记为不可播，下一次刷新直接走投屏(高码)通道。
+   with ch.lock:
+    ch.seg403_streak += 1
+    streak = ch.seg403_streak
+   # 阈值判定统一走 _seg_403_is_global，避免两处各写一遍比较
+   if ch.mode != "cast" and _seg_403_is_global(ch):
+    _mark_native_dead(ch, "bk 切片连续 403 x%d" % streak)
+    _log('chunk 403 slug=%s seq=%s streak=%d -> 源1 降级投屏'
+     % (ch.slug, seq, streak))
    _log('chunk 403 slug=%s seq=%s' % (ch.slug, seq))
    return [503, "text/plain; charset=utf-8", "央视频: 切片签名失效 HTTP 403"]
   if status < 200 or status >= 300:
@@ -4195,9 +4379,12 @@ class Spider(SpiderBase):
    return [503, "text/plain; charset=utf-8", "央视频: 切片 HTTP %d" % status]
   if not body:
    return [503, "text/plain; charset=utf-8", "央视频: 切片空响应 HTTP %d" % status]
+  # 成功回源：清零连续 403 计数，避免偶发抖动累积成误判
+  if ch.seg403_streak:
+   with ch.lock:
+    ch.seg403_streak = 0
   TS_CACHE.put(url, body)
   return [200, "video/mp2t", body, {"Cache-Control": "no-cache, no-store"}]
-
  def _logo_bytes(self, slug):
   info = CHANNEL_MAP.get(slug) or {}
   with _LOGO_CACHE_LOCK:
@@ -4214,6 +4401,11 @@ class Spider(SpiderBase):
   if ch is None:
    return "未知频道: %s\n" % slug
   out = ["频道: %s  模式: %s" % (ch.slug, ch.mode)]
+  if ch.native_dead:
+   out.append("源1 状态: 已判定不可播 (%s) 投屏=%s"
+    % (ch.native_dead_reason or "-", "可用" if ch.castable else "无通道"))
+  if ch.seg403_streak:
+   out.append("切片403连续: %d" % ch.seg403_streak)
   if mode == "redirect" or (self.live_mode == "redirect" and mode != "proxy"):
    started = time.time()
    url = _upstream_url(ch)
@@ -4246,7 +4438,11 @@ class Spider(SpiderBase):
    ch = CHANNEL_STATE[slug]
    with ch.lock:
     count = len(ch.order)
-   lines.append("%-14s mode=%-6s segs=%-4d err=%s" % (slug, ch.mode, count, ch.last_error))
+   flag = ""
+   if ch.native_dead:
+    flag = " DEAD(源1)" if ch.castable else " DEAD(无投屏)"
+   lines.append("%-14s mode=%-6s segs=%-4d%s err=%s"
+    % (slug, ch.mode, count, flag, ch.last_error))
   return "\n".join(lines) + "\n"
 
  # ---------------- 小工具 ----------------
