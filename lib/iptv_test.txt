@@ -238,8 +238,8 @@ RTHK31,http://php.jdshipin.com:8880/TVOD/iptv.php?id=rthk31$LR•IPV4
 中视,https://raw.githubusercontent.com/ChiSheng9/iptv/master/TV09.m3u8$LR•IPV4
 凤凰卫视中文台,http://43.152.224.209/qctv.fengshows.cn/live/0701pcc72.flv$LR•IPV4•2『线路1』
 凤凰卫视中文台,http://playtv-live.ifeng.com/live/06OLEGEGM4G_audio.m3u8$LR•IPV4•2『线路2』
-凤凰卫视资讯台,http://221.7.175.154:8445/tsfile/live/1021_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•4『线路1』
-凤凰卫视资讯台,http://43.152.224.209/qctv.fengshows.cn/live/0701pin72.flv$LR•IPV4•4『线路2』
+凤凰卫视资讯台,http://43.152.224.209/qctv.fengshows.cn/live/0701pin72.flv$LR•IPV4•4『线路1』
+凤凰卫视资讯台,http://221.7.175.154:8445/tsfile/live/1021_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•4『线路2』
 凤凰卫视资讯台,http://playtv-live.ifeng.com/live/06OLEEWQKN4_audio.m3u8$LR•IPV4•4『线路3』
 凤凰卫视资讯台,http://php.jdshipin.com/TVOD/iptv.php?id=fhzx$LR•IPV4•4『线路4』
 凤凰卫视香港台,http://43.152.224.209/qctv.fengshows.cn/live/0701phk72.flv$LR•IPV4•3『线路1』
@@ -255,17 +255,17 @@ RTHK31,http://php.jdshipin.com:8880/TVOD/iptv.php?id=rthk31$LR•IPV4
 (卖)(变)音乐欣赏,http://61.221.215.25:8800/hls/49/index.m3u8$LR•IPV4
 
 天津频道,#genre#
-天津,http://198.204.228.26/live/tjwshd.m3u8$LR•IPV4•13『线路1』
-天津,http://192.151.150.154/live/tjwshd.m3u8$LR•IPV4•13『线路2』
-天津,http://173.208.212.130:8181/720p/tjwshd.m3u8$LR•IPV4•13『线路3』
-天津,http://204.12.221.218:8181/3m1080p/tjwshd.m3u8$LR•IPV4•13『线路4』
-天津,http://36.136.38.87:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路5』
-天津,http://119.39.9.8:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=0&authid=0$LR•IPV4•13『线路6』
-天津,http://120.237.39.10:9901/tsfile/live/1067_1.m3u8?key=txiptv&playlive=1&down=1$LR•IPV4•13『线路7』
-天津,http://124.90.45.52:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路8』
-天津,http://110.72.84.64:808/hls/20/index.m3u8$LR•IPV4•13『线路9』
-天津,http://110.72.84.47:808/hls/20/index.m3u8$LR•IPV4•13『线路10』
-天津,http://222.169.85.8:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路11』
+天津,http://222.169.85.8:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路1』
+天津,http://198.204.228.26/live/tjwshd.m3u8$LR•IPV4•13『线路2』
+天津,http://192.151.150.154/live/tjwshd.m3u8$LR•IPV4•13『线路3』
+天津,http://173.208.212.130:8181/720p/tjwshd.m3u8$LR•IPV4•13『线路4』
+天津,http://204.12.221.218:8181/3m1080p/tjwshd.m3u8$LR•IPV4•13『线路5』
+天津,http://36.136.38.87:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路6』
+天津,http://119.39.9.8:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=0&authid=0$LR•IPV4•13『线路7』
+天津,http://120.237.39.10:9901/tsfile/live/1067_1.m3u8?key=txiptv&playlive=1&down=1$LR•IPV4•13『线路8』
+天津,http://124.90.45.52:9901/tsfile/live/0135_1.m3u8?key=txiptv&playlive=1&authid=0$LR•IPV4•13『线路9』
+天津,http://110.72.84.64:808/hls/20/index.m3u8$LR•IPV4•13『线路10』
+天津,http://110.72.84.47:808/hls/20/index.m3u8$LR•IPV4•13『线路11』
 天津,http://sagrad.org:8181/3m1080p/tjws.m3u8$LR•IPV4•13『线路12』
 天津,http://[2409:8087:8:21::18]:6610/otttv.bj.chinamobile.com/PLTV/88888888/224/3221226954/1.m3u8?GuardEncType=2&accountinfo=%7E%7EV2.0%7Eaf3wyULP1h575eM_4ByMDg%7EtP4-l0lmSfjwLWEfK_el1vH_mv-s1zo4AQJwdedaVwG9xkuFTDg8J26cwOrNJzn20BErrHdLhuZ9EzLUCD3PMW-OMx4MGteHV2vLeW6BqoY%2CEND$LR•IPV6•13『线路13』
 
