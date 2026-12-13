@@ -27,6 +27,14 @@
       响应 {"code":200,"url":"<b64密文>","type":"m3u8","aes_key":"<b64>","aes_iv":"<b64>",...}
    4) 解密: aes_key/aes_iv 先 RC4 还原(deplay) -> AES-128-CBC(url密文, key, iv) -> m3u8
       m3u8 含时效签名 (网易 CDN 分片), 必须每次播放实时解析, 不缓存。
+
+网路层实测 (2026-12-13 复测):
+- 风控会话: 未带 Cookie 的首次访问返回 403 + Set-Cookie + JS 重定向同 URL
+  (window.location.href), 同一会话携 Cookie 复访即 200, 无需执行 JS。
+  壳 fetch/post 无 Cookie 状态 → 直连路径必须自持 Session (_session);
+  App 注入 net 时仍优先走 net.req。403 挑战页立即复访, 403/429 抖动退避重试。
+- 429 为短时全站限流 (约 10s 量级), 高频连发必触发; 搜索仍强制验证码。
+- 线路直链示例: 高清C -> toutiaovod mp4; BF有广 -> 外链 m3u8 (ksdiy/xn--3jv)。
 """
 
 import base64
@@ -120,7 +128,7 @@ VERIFY_MARK = "系统安全验证"
 # ---------------------------------------------------------------- AES 解密
 _SBOX = (
     99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118,
-    186, 202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114,
+    202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114,
     192, 183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49,
     21, 4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117,
     9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132, 83,
@@ -230,8 +238,8 @@ def _pure_aes128_cbc_decrypt(data, key, iv):
         add_round(block, round_key(rk, 10))
         for rnd in range(9, 0, -1):
             sub_shift(block, True)
-            mix_columns(block, True)
             add_round(block, round_key(rk, rnd))
+            mix_columns(block, True)
         sub_shift(block, True)
         add_round(block, round_key(rk, 0))
         for i in range(16):
@@ -274,10 +282,19 @@ class Spider(BaseSpider):
         return "歪比巴卜"
 
     # ------------------------------------------------------------ helpers
+    def _session(self):
+        """直连带状态 requests.Session (Cookie 持久化 + 连接复用)。"""
+        if getattr(self, "_sess", None) is None:
+            import requests as _rq
+            self._sess = _rq.Session()
+        return self._sess
+
     def _call_net(self, url, options=None):
-        """统一网络出口: 优先 App 注入的 self.net.req, 否则用 base.spider 的 fetch/post
-        (FongMi com.fongmi.chaquo.Spider 5.1.6 实测不注入 net, 只有 requests 封装)。
-        返回 {code, content} 或 {error}, timeout 选项为毫秒。"""
+        """统一网络出口: 优先 App 注入的 self.net.req, 否则用自持 Session。
+
+        实测 (2026-12-13): 本站对未知会话返回 403 + Set-Cookie + JS 重定向同 URL,
+        同一会话携 Cookie 复访即 200。壳 fetch/post 无 Cookie 状态, 重试永远是
+        裸请求 → 永远 403; 直连路径必须自持 Session 维持 Cookie。"""
         opts = dict(options or {})
         net = getattr(self, "net", None)
         if net is not None and hasattr(net, "req"):
@@ -286,17 +303,21 @@ class Spider(BaseSpider):
         timeout = (opts.get("timeout") or TIMEOUT_MS) / 1000.0
         method = str(opts.get("method") or "GET").upper()
         try:
+            s = self._session()
             if method == "POST":
-                rsp = self.post(url, data=opts.get("body"), headers=headers,
-                                timeout=timeout)
+                rsp = s.post(url, data=opts.get("body"), headers=headers,
+                             timeout=timeout)
             else:
-                rsp = self.fetch(url, headers=headers, timeout=timeout)
+                rsp = s.get(url, headers=headers, timeout=timeout)
             return {"code": rsp.status_code, "content": rsp.text}
         except Exception as e:
             return {"error": "%s: %s" % (type(e).__name__, e)}
 
     def _req(self, url, options=None):
-        """统一请求；网络错误 / 非 2xx / 验证码页 / 429 直接抛错，不伪装成功。"""
+        """统一请求；网络错误 / 非 2xx / 验证码页 / 429 直接抛错，不伪装成功。
+
+        柜台页重试逻辑见下方循环。
+        """
         opts = {"timeout": TIMEOUT_MS}
         if options:
             opts.update(options)
@@ -314,10 +335,20 @@ class Spider(BaseSpider):
         headers.setdefault("sec-ch-ua-platform", '"Windows"')
         headers.setdefault("Upgrade-Insecure-Requests", "1")
         headers.setdefault("Referer", self.site + "/")
-        r = self._call_net(url, opts)
-        if r.get("error"):
-            raise ValueError("请求失败: %s" % r["error"])
-        code = r.get("code", 0)
+        for attempt in range(4):
+            r = self._call_net(url, opts)
+            if r.get("error"):
+                raise ValueError("请求失败: %s" % r["error"])
+            code = r.get("code", 0)
+            if code in (403, 429) and attempt < 3:
+                body = r.get("content") or ""
+                if code == 403 and attempt == 0 and "window.location.href" in body:
+                    # 挑战页: Cookie 已由 Session 记下, 立即携 Cookie 重访同 URL
+                    continue
+                import time as _t
+                _t.sleep(3 if attempt else 2)   # 限流窗口 / 残余 403 抖动, 退避重试
+                continue
+            break
         if code == 429:
             raise ValueError("站点限流 (429)，请稍后再试")
         if not 200 <= code < 300:
