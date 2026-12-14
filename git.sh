@@ -193,14 +193,15 @@ do_add() {
         3)
             # 逐行询问；文件名可能含空格，直接传给 git add --
             local staged_n=0
-            while IFS= read -r line; do
+            while IFS= read -r line <&3; do
                 [ -z "$line" ] && continue
                 local st f
-                # porcelain 格式: 两位状态码 + 空格 + 文件名（长路径可能带 " 引号）
                 st="${line:0:2}"
                 f="${line:3}"
-                # 去掉 git status 对含空格路径自动加的引号
-                f="${f%\"}"; f="${f#\"}"
+                # 仅在首尾确实有引号时剥掉
+                if [[ "$f" == \"*\" ]]; then
+                    f="${f:1:-1}"
+                fi
                 echo -e "  ${CYAN}$st  $f${NC}"
                 if confirm "  暂存该文件?"; then
                     if git add -- "$f" 2>/dev/null; then
@@ -209,9 +210,7 @@ do_add() {
                         warn_msg "无法暂存 $f，跳过。"
                     fi
                 fi
-            done <<EOF
-$changes
-EOF
+            done 3<<< "$changes"
             if [ "$staged_n" -gt 0 ]; then
                 success_msg "已按选择暂存 $staged_n 个文件。"
             else
@@ -279,18 +278,22 @@ do_push() {
     local curr
     curr=$(current_branch)
 
-    # upstream 缺失时首推建立跟踪关系，避免后续 push 一直缺 upstream
+    local push_out push_status
     if ! git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
         info_msg "当前分支无 upstream，推送并设置 origin/$curr 为上游..."
-        if git push --set-upstream origin "$curr"; then
-            success_msg "代码已成功同步至云端！upstream 已建立。"
-            return 0
-        fi
+        push_out=$(git push --set-upstream origin "$curr" 2>&1)
+        push_status=$?
     else
-        if git push origin "$curr"; then
-            success_msg "代码已成功同步至云端！"
-            return 0
-        fi
+        push_out=$(git push origin "$curr" 2>&1)
+        push_status=$?
+    fi
+
+    # ★ 关键：无论成败都打印 git 的原始输出
+    echo -e "$push_out"
+
+    if [ $push_status -eq 0 ]; then
+        success_msg "代码已成功同步至云端！"
+        return 0
     fi
 
     # 推送被拒：先尝试 rebase 保留远端新提交，force 仅作为备选
