@@ -61,5 +61,5 @@ archive/
 *.pack
 *.pyc
 
-.backup
-*.backup
+# backup directory
+.backup/

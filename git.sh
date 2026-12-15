@@ -305,7 +305,7 @@ do_push() {
     case "$push_mode" in
         1)
             info_msg "正在 git pull --rebase origin $curr 后重推..."
-            if git pull --rebase origin "$curr" && git push origin "$curr"; then
+            if git pull --rebase --autostash origin "$curr" && git push origin "$curr"; then
                 success_msg "变基后重推成功！"
                 return 0
             fi
