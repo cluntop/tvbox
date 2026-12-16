@@ -8,9 +8,9 @@ TVBox / Hipy / T4 / DrPy 爬虫源
 import sys
 import re
 import json
-from urllib.parse import quote, unquote
-
-import requests
+import urllib.error
+import urllib.request
+from urllib.parse import unquote, urlencode
 
 sys.path.append('..')
 
@@ -24,30 +24,30 @@ except Exception:
 class Spider(BaseSpider):
 
     host = 'https://www.olevod.one'
+    PAGE_SIZE = 60
+    SEARCH_PAGE_SIZE = 24
+    TIMEOUT_MS = 15000
 
     UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
 
     def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update({
+        self.headers = {
             'User-Agent': self.UA,
             'Referer': self.host + '/',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        })
+        }
 
     def getName(self):
         return "欧乐影院"
 
     def init(self, extend=''):
-        self.__init__()
+        self.headers['Referer'] = self.host + '/'
 
     def destroy(self):
-        try:
-            self.session.close()
-        except Exception:
-            pass
+        # self.net 由宿主管理，不能在爬虫中关闭。
+        return None
 
     def isVideoFormat(self, url):
         if not url:
@@ -92,16 +92,60 @@ class Spider(BaseSpider):
             u = re.sub(r'^https?://[^/]+', '', u)
         return u if u.startswith('/') else '/' + u
 
-    def fetch(self, url, headers=None, timeout=15):
-        h = dict(self.session.headers)
-        if headers:
-            h.update(headers)
+    def _call_net(self, url, options=None):
+        """优先使用宿主网络层；独立运行时仅用标准库兜底。"""
+        opts = dict(options or {})
+        net = getattr(self, 'net', None)
+        if net is not None and hasattr(net, 'req'):
+            response = net.req(url, opts)
+            if not isinstance(response, dict):
+                raise RuntimeError('网络层返回了无效响应')
+            if response.get('error'):
+                raise RuntimeError('请求失败: %s' % response['error'])
+            code = response.get('code')
+            if code is None:
+                raise RuntimeError('网络层响应缺少状态码')
+            try:
+                code = int(code)
+            except (TypeError, ValueError):
+                raise RuntimeError('网络层响应状态码无效: %s' % code)
+            if not 200 <= code < 300:
+                raise RuntimeError('HTTP %d' % code)
+            content = response.get('content')
+            if isinstance(content, bytes):
+                content = content.decode('utf-8', 'replace')
+            if content is None:
+                content = ''
+            if not isinstance(content, str):
+                raise RuntimeError('网络层响应正文无效')
+            return content
+
+        request = urllib.request.Request(
+            url,
+            headers=dict(opts.get('headers') or self.headers),
+            method=str(opts.get('method') or 'GET').upper(),
+        )
+        timeout = float(opts.get('timeout') or self.TIMEOUT_MS) / 1000.0
         try:
-            r = self.session.get(url, headers=h, timeout=timeout)
-            r.encoding = 'utf-8'
-            return r.text if r.text else ''
-        except Exception:
-            return ''
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                code = int(getattr(response, 'status', 200) or 200)
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError('HTTP %d' % int(exc.code)) from exc
+        except Exception as exc:
+            raise RuntimeError('请求失败: %s' % exc) from exc
+        if not 200 <= code < 300:
+            raise RuntimeError('HTTP %d' % code)
+        return body.decode('utf-8', 'replace')
+
+    def fetch(self, url, headers=None, timeout=15):
+        opts = {
+            'headers': dict(self.headers),
+            'timeout': int(timeout * 1000),
+        }
+        if headers:
+            opts['headers'].update(headers)
+        return self._call_net(url, opts)
 
     @staticmethod
     def _strip(html_text):
@@ -125,7 +169,8 @@ class Spider(BaseSpider):
             return res
         seen = set()
         pattern = re.compile(
-            r'<li[^>]*class="[^"]*vodlist_item[^"]*"[^>]*>([\s\S]*?)</li>', re.I)
+            r'<li[^>]*class="[^"]*(?:vodlist_item|searchlist_item)[^"]*"[^>]*>'
+            r'([\s\S]*?)</li>', re.I)
         blocks = pattern.findall(html)
         if not blocks:
             blocks = re.findall(r'(<a[^>]*vodlist_thumb[\s\S]*?</a>)', html, re.I)
@@ -150,7 +195,7 @@ class Spider(BaseSpider):
 
             name = self._attr(tag, 'title')
             if not name:
-                t = re.search(r'<p[^>]*class="[^"]*vodlist_title[^"]*"[^>]*>'
+                t = re.search(r'<p[^>]*class="[^"]*(?:vodlist_title|searchlist_title)[^"]*"[^>]*>'
                               r'[\s\S]*?<a[^>]*>([\s\S]*?)</a>', block, re.I)
                 if t:
                     name = self._strip(t.group(1))
@@ -160,19 +205,14 @@ class Spider(BaseSpider):
                     name = t.group(1).strip()
 
             remark = ''
-            r = re.search(r'<span[^>]*class="[^"]*text_right text_dy[^"]*"[^>]*>'
+            r = re.search(r'<span[^>]*class="[^"]*(?:text_right text_dy|searchlist_info|pic_text|searchlist_note)[^"]*"[^>]*>'
                           r'([\s\S]*?)</span>', block, re.I)
             if r:
                 remark = self._strip(r.group(1))
                 if remark.lower() == 'none':
                     remark = ''
             if not remark:
-                r = re.search(r'<span[^>]*class="[^"]*pic_text[^"]*"[^>]*>'
-                              r'([\s\S]*?)</span>', block, re.I)
-                if r:
-                    remark = self._strip(r.group(1))
-            if not remark:
-                r = re.search(r'<p[^>]*class="[^"]*vodlist_sub[^"]*"[^>]*>'
+                r = re.search(r'<p[^>]*class="[^"]*(?:vodlist_sub|searchlist_sub)[^"]*"[^>]*>'
                               r'([\s\S]*?)</p>', block, re.I)
                 if r:
                     remark = self._strip(r.group(1))[:30]
@@ -251,14 +291,9 @@ class Spider(BaseSpider):
             ],
         }
 
-        # ★ 首页推荐 = 直接抓首页的 ul.vodlist > li.vodlist_item 卡片
+        # 首页推荐 = 直接抓首页的 ul.vodlist > li.vodlist_item 卡片
         #   （不要用 ul.hom_mob_list > a.mob_btn，那是顶部导航按钮）
-        home_list = []
-        try:
-            html = self.fetch(self.host + '/')
-            home_list = self.parse_vodlist(html)
-        except Exception:
-            home_list = []
+        home_list = self.parse_vodlist(self.fetch(self.host + '/'))
 
         return {
             'class': classes,
@@ -287,23 +322,25 @@ class Spider(BaseSpider):
                 v = str(v).strip()
                 if v == '' or v.lower() == 'all':
                     continue
-                params.append('%s=%s' % (k, quote(v)))
+                params.append((str(k), v))
 
         if page > 1:
-            params.append('page=%d' % page)
+            params.append(('page', str(page)))
 
         url = self.host + path
         if params:
-            url += ('&' if '?' in url else '?') + '&'.join(params)
+            url += ('&' if '?' in url else '?') + urlencode(params)
 
         html = self.fetch(url, headers={'Referer': self.host + '/'})
         vod_list = self.parse_vodlist(html)
 
+        # 分类分页：满页时允许 App 继续请求；不足一页时明确停止。
+        # 站点未给出可靠总页数/总条数，因此 total 不伪造。
+        pagecount = page + 1 if len(vod_list) >= self.PAGE_SIZE else page
         return {
             'page': page,
-            'pagecount': 99,
-            'limit': 20,
-            'total': 999,
+            'pagecount': pagecount,
+            'limit': self.PAGE_SIZE,
             'list': vod_list,
         }
 
@@ -311,7 +348,11 @@ class Spider(BaseSpider):
     # 详情
     # ------------------------------------------------------------------ #
     def detailContent(self, ids):
+        if not ids:
+            return {'list': []}
         vod_id = ids[0] if isinstance(ids, list) else ids
+        if not vod_id:
+            return {'list': []}
         url = self.abs_url(vod_id)
         html = self.fetch(url, headers={'Referer': self.host + '/'})
 
@@ -623,47 +664,29 @@ class Spider(BaseSpider):
     # ------------------------------------------------------------------ #
     # 搜索
     # ------------------------------------------------------------------ #
-    def _searchContent_raw(self, key, quick, pg="1"):
-        result = []
-        if not key:
-            return {'list': result}
-
-        try:
-            urls = [
-                self.host + '/search.html?wd=' + quote(key),
-                self.host + '/vodsearch/-------------.html?wd=' + quote(key),
-                self.host + '/index.php/vod/search.html?wd=' + quote(key),
-            ]
-            for u in urls:
-                html = self.fetch(u, headers={'Referer': self.host + '/'})
-                if not html:
-                    continue
-                lst = self.parse_vodlist(html)
-                if lst:
-                    result = lst
-                    break
-        except Exception:
-            pass
-
-        return {'list': result}
-
     def searchContent(self, key, quick, pg="1"):
-        data = self._searchContent_raw(key, quick)
-        return self._normalize_page(data, pg)
-
-    def _normalize_page(self, data, pg):
-        if not isinstance(data, dict):
-            data = {"list": data if isinstance(data, list) else []}
-        if not isinstance(data.get("list"), list):
-            data["list"] = []
         try:
             page = max(1, int(pg))
-        except Exception:
+        except (TypeError, ValueError):
             page = 1
-        if not data.get("page"):
-            data["page"] = page
-        if not data.get("limit"):
-            data["limit"] = len(data["list"])
-        if not data.get("pagecount"):
-            data["pagecount"] = page + 1 if data["list"] else page
-        return data
+
+        if not key:
+            return {'list': [], 'page': page, 'pagecount': 1,
+                    'limit': self.SEARCH_PAGE_SIZE}
+
+        # 当前公开站点的 /search.html 只交付第一页；旧 vodsearch 路由族与
+        # 新版 /api.php/search/index 均未启用。为避免把第一页伪装成后续页，
+        # 第二页及以后直接返回空列表，不发起请求。
+        if page > 1:
+            return {'list': [], 'page': page, 'pagecount': 1,
+                    'limit': self.SEARCH_PAGE_SIZE}
+
+        url = self.host + '/search.html?' + urlencode({'wd': str(key).strip()})
+        html = self.fetch(url, headers={'Referer': self.host + '/'})
+        result = self.parse_vodlist(html)
+        return {
+            'list': result,
+            'page': 1,
+            'pagecount': 1,
+            'limit': self.SEARCH_PAGE_SIZE,
+        }

@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 # 多多视频 - duoduosdf12223234334.top
-# by TRAE
-# Vue SPA + 苹果CMS API + 解析播放
-import re
-import sys
-import json
-import time
-import os
+# Vue SPA + 苹果CMS API + protobuf 播放解码
 import hashlib
-import urllib.request
-import urllib.parse
+import json
+import os
+import re
 import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
 from urllib.parse import quote
 
 sys.path.append('..')
@@ -28,8 +27,8 @@ class Spider(Spider):
         self.ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         self.web_sign = "ddtvf65f3a83d6d9ad6f"
         self.x_client = "8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a"
-        # type_id -> type_name 映射 (API的type_id参数无效, 必须用type_name)
         self._type_map = {"1": "电影", "2": "剧集", "3": "动漫", "4": "综艺"}
+        self._decode_reason = ""
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.check_hostname = False
         self._ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -38,18 +37,17 @@ class Spider(Spider):
         return []
 
     def isVideoFormat(self, url):
-        pass
+        return bool(url) and (".m3u8" in url.lower() or ".mp4" in url.lower())
 
     def manualVideoCheck(self):
-        pass
+        return False
 
     def action(self, action):
-        pass
+        return {}
 
     def destroy(self):
         pass
 
-    # ---- decode/url 签名 (逆向自 web_app_wasm) ----
     DEV = "com.web.player"
     ID = "WF-2c064bc5b3400788f31b848849bc3a60f835423ba2dfe69d7ea93974c216e4f2"
     SK = "WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d1"
@@ -94,7 +92,10 @@ class Spider(Spider):
             key = 0
             shift = 0
             while True:
-                b = data[i]; i += 1
+                if i >= n:
+                    raise ValueError("decode response truncated")
+                b = data[i]
+                i += 1
                 key |= (b & 0x7f) << shift
                 shift += 7
                 if not (b & 0x80):
@@ -105,7 +106,10 @@ class Spider(Spider):
                 val = 0
                 shift = 0
                 while True:
-                    b = data[i]; i += 1
+                    if i >= n:
+                        raise ValueError("decode response truncated")
+                    b = data[i]
+                    i += 1
                     val |= (b & 0x7f) << shift
                     shift += 7
                     if not (b & 0x80):
@@ -115,23 +119,53 @@ class Spider(Spider):
                 ln = 0
                 shift = 0
                 while True:
-                    b = data[i]; i += 1
+                    if i >= n:
+                        raise ValueError("decode response truncated")
+                    b = data[i]
+                    i += 1
                     ln |= (b & 0x7f) << shift
                     shift += 7
                     if not (b & 0x80):
                         break
-                result[field] = data[i:i+ln]
+                if i + ln > n:
+                    raise ValueError("decode response truncated")
+                result[field] = data[i:i + ln]
                 i += ln
             elif wire == 1:
-                result[field] = data[i:i+8]; i += 8
+                if i + 8 > n:
+                    raise ValueError("decode response truncated")
+                result[field] = data[i:i + 8]
+                i += 8
             elif wire == 5:
-                result[field] = data[i:i+4]; i += 4
+                if i + 4 > n:
+                    raise ValueError("decode response truncated")
+                result[field] = data[i:i + 4]
+                i += 4
             else:
-                break
+                raise ValueError("unsupported protobuf wire type %d" % wire)
         return result
 
+    def _decode_fields(self, fields):
+        code = fields.get(1, 0)
+        msg = fields.get(4, b"")
+        if isinstance(msg, bytes):
+            msg = msg.decode('utf-8', errors='replace')
+        url = fields.get(3)
+        if code == 1 and url:
+            return url.decode('utf-8', errors='replace'), ""
+        reason = fields.get(2)
+        if isinstance(reason, bytes):
+            reason = reason.decode('utf-8', errors='replace')
+        if code == 0 and reason in ("PLATFORM_NOT_ALLOWED", "LOGIN_REQUIRED", "VIP_REQUIRED"):
+            return "", reason
+        if code == 0 and reason:
+            return "", reason
+        return "", msg or "decode code %s" % code
+
     def _decode_url(self, token, play_from):
-        """调用 decode/url 接口, 返回真实可播放地址; 失败返回空串"""
+        last_error = ""
+        last_reason = ""
+        self._decode_reason = ""
         for attempt in range(3):
             try:
                 ts_ms = int(time.time() * 1000)
@@ -145,353 +179,285 @@ class Spider(Spider):
                 req.add_header("web-sign", self.web_sign)
                 resp = urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx)
                 fields = self._parse_decode_response(resp.read())
-                url = fields.get(3)
-                if url and url.startswith(b"http"):
-                    return url.decode('utf-8', errors='replace')
-                time.sleep(0.5)
+                real, reason = self._decode_fields(fields)
+                if real:
+                    return real
+                last_reason = reason
+                last_error = reason
+                if reason in ("PLATFORM_NOT_ALLOWED", "LOGIN_REQUIRED", "VIP_REQUIRED"):
+                    break
             except Exception as e:
-                print(f'decode_url error: {e}')
+                last_error = str(e)
+            if attempt < 2:
                 time.sleep(0.5)
+        print(f'decode_url error: {last_error}')
+        self._decode_reason = last_reason
         return ""
 
-    def fetch_html(self, url):
-        """发送带签名头的HTTP请求"""
+    def _get_json(self, path):
         try:
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(self.api + path)
             req.add_header("User-Agent", self.ua)
             req.add_header("Accept", "application/json")
             req.add_header("X-Client", self.x_client)
             req.add_header("web-sign", self.web_sign)
-            resp = urllib.request.urlopen(req, timeout=15, context=self._ssl_ctx)
-            return resp.read().decode('utf-8', errors='replace')
+            resp = urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx)
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+            if data.get("code") != 200:
+                raise ValueError(data.get("msg") or "API code %s" % data.get("code"))
+            return data
         except Exception as e:
-            print(f'fetch_html error: {e}')
-            return ""
+            print(f'API error: {e}')
+            return None
+
+    def _item(self, video):
+        return {
+            "vod_id": str(video.get("vod_id", "")),
+            "vod_name": str(video.get("vod_name", "")),
+            "vod_pic": str(video.get("vod_pic", "")),
+            "vod_remarks": str(video.get("vod_remarks", "")),
+        }
 
     def homeContent(self, filter):
         result = {"class": [], "filters": {}, "list": []}
-        try:
-            html = self.fetch_html(self.api + "/index/home")
-            if html:
-                data = json.loads(html)
-                if data.get("code") == 200 and data.get("data"):
-                    home = data["data"]
-                    categories = home.get("categories", [])
-                    for cat in categories:
-                        type_name = cat.get("type_name", "")
-                        type_id = str(cat.get("type_id", ""))
-                        result["class"].append({
-                            "type_name": type_name,
-                            "type_id": type_id,
-                        })
-                    result["filters"] = self._build_filters()
-                    seen = set()
-                    for cat in categories:
-                        videos = cat.get("videos", [])
-                        for v in videos:
-                            vid = str(v.get("vod_id", ""))
-                            if vid and vid not in seen:
-                                seen.add(vid)
-                                result["list"].append({
-                                    "vod_id": vid,
-                                    "vod_name": v.get("vod_name", ""),
-                                    "vod_pic": v.get("vod_pic", ""),
-                                    "vod_remarks": v.get("vod_remarks", ""),
-                                })
-                    for rec in home.get("recommend", []):
-                        vid = str(rec.get("vod_id", ""))
-                        if vid and vid not in seen:
-                            seen.add(vid)
-                            result["list"].append({
-                                "vod_id": vid,
-                                "vod_name": rec.get("vod_name", ""),
-                                "vod_pic": rec.get("vod_pic", ""),
-                                "vod_remarks": rec.get("vod_remarks", ""),
-                            })
-        except Exception as e:
-            print(f'homeContent error: {e}')
+        data = self._get_json("/index/home")
+        if not data:
+            return result
+        home = data.get("data") or {}
+        categories = home.get("categories") or []
+        for cat in categories:
+            result["class"].append({
+                "type_name": str(cat.get("type_name", "")),
+                "type_id": str(cat.get("type_id", "")),
+            })
+        result["filters"] = self._build_filters()
+        seen = set()
+        for cat in categories:
+            for video in cat.get("videos") or []:
+                item = self._item(video)
+                if item["vod_id"] and item["vod_id"] not in seen:
+                    seen.add(item["vod_id"])
+                    result["list"].append(item)
+        for video in home.get("recommend") or []:
+            item = self._item(video)
+            if item["vod_id"] and item["vod_id"] not in seen:
+                seen.add(item["vod_id"])
+                result["list"].append(item)
         return result
 
     def homeVideoContent(self):
-        return self.homeContent(False)
+        return {"list": self.homeContent(False)["list"]}
+
+    def _years(self, start):
+        years = [{"n": "全部", "v": ""}]
+        years.extend({"n": str(year), "v": str(year)} for year in range(int(time.localtime().tm_year), int(start) - 1, -1))
+        return years
+
+    def _area_values(self, values):
+        return [{"n": "全部", "v": ""}] + [{"n": value, "v": value} for value in values]
 
     def _build_filters(self):
-        years = [{"n": "全部", "v": ""}]
-        for y in range(2026, 2015, -1):
-            years.append({"n": str(y), "v": str(y)})
-
-        areas = [
-            {"n": "全部", "v": ""},
-            {"n": "大陆", "v": "大陆"}, {"n": "港台", "v": "港台"},
-            {"n": "美国", "v": "美国"}, {"n": "日本", "v": "日本"},
-            {"n": "韩国", "v": "韩国"}, {"n": "泰国", "v": "泰国"},
-            {"n": "其他", "v": "其他"},
-        ]
-
+        movie_class = ["动作", "喜剧", "爱情", "科幻", "恐怖", "悬疑", "犯罪", "战争", "动画", "冒险", "历史", "灾难", "纪录", "剧情"]
+        tv_class = ["爱情", "古装", "武侠", "历史", "家庭", "喜剧", "悬疑", "犯罪", "战争", "奇幻", "科幻", "恐怖"]
+        variety_class = ["真人秀", "音乐", "脱口秀", "歌舞", "爱情"]
+        anime_class = ["冒险", "奇幻", "科幻", "武侠", "悬疑"]
+        movie_area = ["大陆", "香港", "台湾", "美国", "日本", "韩国", "泰国", "印度", "英国", "法国", "德国", "加拿大", "西班牙", "意大利", "澳大利亚", "亚太"]
+        tv_area = ["大陆", "香港", "台湾", "美国", "日本", "韩国", "泰国", "英国"]
+        variety_area = ["大陆", "香港", "台湾", "美国", "日本", "韩国"]
+        anime_area = ["大陆", "日本", "欧美"]
         sorts = [
-            {"n": "时间", "v": "time"},
             {"n": "人气", "v": "hits"},
+            {"n": "最新", "v": "time"},
             {"n": "评分", "v": "score"},
+            {"n": "年份", "v": "year"},
         ]
 
-        movie_class = [
-            {"n": "全部", "v": ""},
-            {"n": "动作", "v": "动作"}, {"n": "喜剧", "v": "喜剧"},
-            {"n": "爱情", "v": "爱情"}, {"n": "科幻", "v": "科幻"},
-            {"n": "恐怖", "v": "恐怖"}, {"n": "剧情", "v": "剧情"},
-            {"n": "战争", "v": "战争"}, {"n": "犯罪", "v": "犯罪"},
-            {"n": "奇幻", "v": "奇幻"}, {"n": "冒险", "v": "冒险"},
-            {"n": "悬疑", "v": "悬疑"}, {"n": "动画", "v": "动画"},
-        ]
-
-        tv_class = [
-            {"n": "全部", "v": ""},
-            {"n": "剧情", "v": "剧情"}, {"n": "喜剧", "v": "喜剧"},
-            {"n": "爱情", "v": "爱情"}, {"n": "科幻", "v": "科幻"},
-            {"n": "悬疑", "v": "悬疑"}, {"n": "恐怖", "v": "恐怖"},
-            {"n": "古装", "v": "古装"}, {"n": "都市", "v": "都市"},
-            {"n": "家庭", "v": "家庭"}, {"n": "战争", "v": "战争"},
-            {"n": "犯罪", "v": "犯罪"}, {"n": "历史", "v": "历史"},
-        ]
-
-        anime_class = [
-            {"n": "全部", "v": ""},
-            {"n": "国产动漫", "v": "国产动漫"}, {"n": "日本动漫", "v": "日本动漫"},
-            {"n": "欧美动漫", "v": "欧美动漫"}, {"n": "海外动漫", "v": "海外动漫"},
-        ]
-
-        variety_filters = [
-            {"key": "area", "name": "地区", "value": areas},
-            {"key": "sort", "name": "排序", "value": sorts},
-            {"key": "year", "name": "年份", "value": years},
-        ]
+        def rows(classes, areas, years):
+            return [
+                {"key": "class", "name": "类型", "value": [{"n": "全部", "v": ""}] + [{"n": value, "v": value} for value in classes]},
+                {"key": "area", "name": "地区", "value": self._area_values(areas)},
+                {"key": "sort", "name": "排序", "value": sorts},
+                {"key": "year", "name": "年份", "value": years},
+            ]
 
         return {
-            "1": [
-                {"key": "class", "name": "类型", "value": movie_class},
-                {"key": "area", "name": "地区", "value": areas},
-                {"key": "sort", "name": "排序", "value": sorts},
-                {"key": "year", "name": "年份", "value": years},
-            ],
-            "2": [
-                {"key": "class", "name": "类型", "value": tv_class},
-                {"key": "area", "name": "地区", "value": areas},
-                {"key": "sort", "name": "排序", "value": sorts},
-                {"key": "year", "name": "年份", "value": years},
-            ],
-            "3": [
-                {"key": "class", "name": "类型", "value": anime_class},
-                {"key": "sort", "name": "排序", "value": sorts},
-                {"key": "year", "name": "年份", "value": years},
-            ],
-            "4": variety_filters,
+            "1": rows(movie_class, movie_area, self._years(2016) + [{"n": "2015-2011", "v": "2015-2011"}, {"n": "2010-2000", "v": "2010-2000"}, {"n": "90年代", "v": "90年代"}, {"n": "80年代", "v": "80年代"}, {"n": "更早", "v": "更早"}]),
+            "2": rows(tv_class, tv_area, self._years(2021) + [{"n": "2020-2016", "v": "2020-2016"}, {"n": "2015-2011", "v": "2015-2011"}, {"n": "2010-2000", "v": "2010-2000"}, {"n": "更早", "v": "更早"}]),
+            "3": rows(anime_class, anime_area, self._years(2011) + [{"n": "更早", "v": "更早"}]),
+            "4": rows(variety_class, variety_area, self._years(2011) + [{"n": "更早", "v": "更早"}]),
         }
 
     def categoryContent(self, tid, pg, filter, extend):
-        page = int(pg) if pg else 1
-        result = {"list": [], "page": page, "pagecount": 1, "limit": 24, "total": 0}
-        try:
-            # API的type_id参数无效, 必须用type_name
-            type_name = self._type_map.get(str(tid), str(tid))
-            url = f"{self.api}/filter/vod?type_name={quote(type_name)}&page={page}&sort=hits"
-            extend = extend or {}
-            area = extend.get("area", "")
-            if area and area != "全部":
-                url += f"&area={quote(area)}"
-            cls = extend.get("class", "")
-            if cls and cls != "全部":
-                url += f"&class={quote(cls)}"
-            year = extend.get("year", "")
-            if year and year != "全部":
-                url += f"&year={year}"
-            sort = extend.get("sort", "") or "hits"
-            url += f"&sort={quote(sort)}"
+        page = max(1, int(pg or 1))
+        extend = extend if isinstance(extend, dict) else {}
+        type_name = self._type_map.get(str(tid), str(tid))
+        params = {"type_name": type_name, "page": page, "sort": str(extend.get("sort") or "hits")}
+        for key in ("class", "area", "year"):
+            value = str(extend.get(key) or "")
+            if value and value != "全部":
+                params[key] = value
+        data = self._get_json("/filter/vod?" + urllib.parse.urlencode(params))
+        if not data:
+            return {"list": [], "page": page, "pagecount": 1, "limit": 24, "total": 0, "msg": "分类接口请求失败"}
+        items = data.get("data") if isinstance(data.get("data"), list) else []
+        limit = int(data.get("limit") or len(items) or 24)
+        page_count = int(data.get("pageCount") or 1)
+        total = int(data.get("total") or len(items))
+        if page > page_count and not items:
+            return {"list": [], "page": page, "pagecount": page_count, "limit": limit, "total": total, "msg": "分类页码越界"}
+        page_count = max(page_count, page if items else 1)
+        return {
+            "list": [self._item(video) for video in items],
+            "page": int(data.get("page") or page),
+            "pagecount": page_count,
+            "limit": limit,
+            "total": total,
+        }
 
-            html = self.fetch_html(url)
-            if html:
-                data = json.loads(html)
-                if data.get("code") == 200 and isinstance(data.get("data"), list):
-                    items = data["data"]
-                    for v in items:
-                        result["list"].append({
-                            "vod_id": str(v.get("vod_id", "")),
-                            "vod_name": v.get("vod_name", ""),
-                            "vod_pic": v.get("vod_pic", ""),
-                            "vod_remarks": v.get("vod_remarks", ""),
-                        })
-                    # 该API不返回真实total/pageCount, 按页满估算翻页
-                    limit = data.get("limit", 24) or 24
-                    result["limit"] = limit
-                    result["total"] = len(items)
-                    if items and len(items) >= limit:
-                        result["pagecount"] = page + 1
-                    else:
-                        result["pagecount"] = page
-        except Exception as e:
-            print(f'categoryContent error: {e}')
-        return result
+    def _detail_data(self, vod_id):
+        data = self._get_json("/vod/get_detail?vod_id=" + quote(str(vod_id), safe=""))
+        if not data:
+            return None
+        values = data.get("data")
+        if isinstance(values, list):
+            return data, values[0] if values else None
+        if isinstance(values, dict):
+            return data, values
+        return data, None
+
+    def _parse_lines(self, vod):
+        froms = str(vod.get("vod_play_from") or "").split("$$$")
+        urls = str(vod.get("vod_play_url") or "").split("$$$")
+        lines = []
+        for index, code in enumerate(froms):
+            code = code.strip()
+            if index >= len(urls) or not code or not urls[index]:
+                continue
+            episodes = []
+            for episode in urls[index].split("#"):
+                parts = episode.rsplit("$", 1)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    continue
+                name = parts[0].strip().replace("$", "＄").replace("#", "＃")
+                episodes.append((name, parts[1].strip()))
+            if episodes:
+                lines.append((code, episodes))
+        return lines
+
+    def _split_lines(self, vod, player_map, vod_id):
+        play_from = []
+        play_url = []
+        for source_index, (code, episodes) in enumerate(self._parse_lines(vod)):
+            values = []
+            for episode_index, (name, _token) in enumerate(episodes, 1):
+                values.append("%s$%s|%d|%d" % (name, vod_id, source_index, episode_index))
+            play_from.append(player_map.get(code, code))
+            play_url.append("#".join(values))
+        return play_from, play_url
 
     def detailContent(self, ids):
         result = {"list": []}
-        try:
-            vod_id = ids[0]
-            html = self.fetch_html(f"{self.api}/vod/get_detail?vod_id={vod_id}")
-            if html:
-                data = json.loads(html)
-                if data.get("code") == 200 and data.get("data"):
-                    vod_list = data["data"]
-                    vod = vod_list[0] if isinstance(vod_list, list) else vod_list
-
-                    vod_play_from = vod.get("vod_play_from", "")
-                    vod_play_url = vod.get("vod_play_url", "")
-
-                    # 按 from 代码匹配显示名 (vodplayer与播放线路不一定对齐)
-                    show_map = {}
-                    for p in (data.get("vodplayer") or []):
-                        src = p.get("from", "")
-                        if src:
-                            show_map[src] = p.get("show", "") or src
-
-                    from_list = vod_play_from.split("$$$") if vod_play_from else []
-                    url_list = vod_play_url.split("$$$") if vod_play_url else []
-
-                    play_from = []
-                    play_url = []
-                    vod_id_str = str(vod.get("vod_id", ""))
-
-                    for i, line_name in enumerate(from_list):
-                        display_name = show_map.get(line_name, line_name)
-                        if i < len(url_list) and url_list[i]:
-                            eps = url_list[i].split("#")
-                            urls = []
-                            for idx, ep in enumerate(eps, start=1):
-                                parts = ep.split("$")
-                                if len(parts) == 2:
-                                    pid_value = f"{vod_id_str}_{i}_{idx}"
-                                    urls.append(f"{parts[0]}${pid_value}")
-                            if urls:
-                                play_from.append(display_name)
-                                play_url.append("#".join(urls))
-
-                    content = vod.get("vod_content", "")
-                    vod_content = re.sub(r'<[^>]+>', '', content).strip()
-
-                    result["list"] = [{
-                        "vod_id": str(vod.get("vod_id", "")),
-                        "vod_name": vod.get("vod_name", ""),
-                        "vod_pic": vod.get("vod_pic", ""),
-                        "vod_director": vod.get("vod_director", ""),
-                        "vod_actor": vod.get("vod_actor", ""),
-                        "vod_year": str(vod.get("vod_year", "")),
-                        "vod_area": vod.get("vod_area", ""),
-                        "vod_content": vod_content,
-                        "vod_remarks": vod.get("vod_remarks", ""),
-                        "vod_play_from": "$$$".join(play_from),
-                        "vod_play_url": "$$$".join(play_url),
-                    }]
-        except Exception as e:
-            print(f'detailContent error: {e}')
+        for vod_id in ids or []:
+            data, vod = self._detail_data(vod_id)
+            if not vod:
+                continue
+            player_map = {}
+            for player in data.get("vodplayer") or []:
+                code = str(player.get("from") or "")
+                if code:
+                    player_map[code] = str(player.get("show") or code)
+            play_from, play_url = self._split_lines(vod, player_map, vod_id)
+            content = re.sub(r'<[^>]+>', '', str(vod.get("vod_content") or "")).strip()
+            result["list"].append({
+                "vod_id": str(vod.get("vod_id", vod_id)),
+                "vod_name": str(vod.get("vod_name", "")),
+                "vod_pic": str(vod.get("vod_pic", "")),
+                "vod_director": str(vod.get("vod_director", "")),
+                "vod_actor": str(vod.get("vod_actor", "")),
+                "vod_year": str(vod.get("vod_year", "")),
+                "vod_area": str(vod.get("vod_area", "")),
+                "vod_class": str(vod.get("vod_class", "")),
+                "vod_content": content,
+                "vod_remarks": str(vod.get("vod_remarks", "")),
+                "vod_play_from": "$$$".join(play_from),
+                "vod_play_url": "$$$".join(play_url),
+            })
         return result
-
-    def _searchContent_raw(self, key, quick, pg="1"):
-        result = {"list": [], "page": int(pg) if pg else 1}
-        try:
-            wd = quote(key)
-            url = f"{self.api}/search/index?wd={wd}&page={pg}"
-            html = self.fetch_html(url)
-            if html:
-                data = json.loads(html)
-                if data.get("code") == 200 and isinstance(data.get("data"), list):
-                    for v in data["data"]:
-                        result["list"].append({
-                            "vod_id": str(v.get("vod_id", "")),
-                            "vod_name": v.get("vod_name", ""),
-                            "vod_pic": v.get("vod_pic", ""),
-                            "vod_remarks": v.get("vod_remarks", ""),
-                        })
-        except Exception as e:
-            print(f'searchContent error: {e}')
-        return result
-
-    def _ref_host(self, url):
-        """从播放链接中提取 scheme://host 作为 Referer"""
-        try:
-            pr = urllib.parse.urlparse(url)
-            if pr.scheme and pr.netloc:
-                return f"{pr.scheme}://{pr.netloc}"
-        except Exception:
-            pass
-        return self.host
-
-    def playerContent(self, flag, pid, vipFlags):
-        result = {}
-        try:
-            # pid格式: vod_id_线路序号_集数序号
-            parts = pid.split("_")
-            vod_id = parts[0]
-            src_idx = int(parts[1]) if len(parts) > 1 else 0
-            ep_idx = int(parts[2]) if len(parts) > 2 else 1
-            src_code = ""
-
-            html = self.fetch_html(f"{self.api}/vod/get_detail?vod_id={vod_id}")
-            if html:
-                data = json.loads(html)
-                if data.get("code") == 200 and data.get("data"):
-                    vod_list = data["data"]
-                    vod = vod_list[0] if isinstance(vod_list, list) else vod_list
-                    froms = (vod.get("vod_play_from") or "").split("$$$")
-                    urls = (vod.get("vod_play_url") or "").split("$$$")
-                    if src_idx < len(froms):
-                        src_code = froms[src_idx]
-                    if src_idx < len(urls):
-                        eps = urls[src_idx].split("#")
-                        if ep_idx <= len(eps):
-                            ep_parts = eps[ep_idx - 1].split("$")
-                            if len(ep_parts) == 2:
-                                token = ep_parts[1]
-                                real = self._decode_url(token, src_code)
-                                if real:
-                                    result["parse"] = 0
-                                    result["url"] = real
-                                    result["header"] = {
-                                        "User-Agent": self.ua,
-                                        "Referer": self._ref_host(real),
-                                    }
-                                    return result
-
-            # 回退: 用网站播放页
-            result["parse"] = 1
-            url = f"{self.host}/play/{vod_id}?ep={ep_idx}"
-            if src_code:
-                url += f"&source={quote(src_code)}"
-            result["url"] = url
-            result["header"] = {"User-Agent": self.ua, "Referer": self.host}
-        except Exception as e:
-            print(f'playerContent error: {e}')
-            result["parse"] = 0
-            result["url"] = ""
-        return result
-
-    def localProxy(self, params):
-        return None
 
     def searchContent(self, key, quick, pg="1"):
-        data = self._searchContent_raw(key, quick, pg)
-        return self._normalize_page(data, pg)
+        page = max(1, int(pg or 1))
+        query = str(key or "").strip()
+        if not query:
+            return {"list": [], "page": page, "pagecount": 1, "limit": 15, "total": 0}
+        params = {"wd": query, "page": page, "limit": 15}
+        data = self._get_json("/search/index?" + urllib.parse.urlencode(params))
+        if not data:
+            return {"list": [], "page": page, "pagecount": 1, "limit": 15, "total": 0, "msg": "搜索接口请求失败"}
+        items = data.get("data") if isinstance(data.get("data"), list) else []
+        limit = int(data.get("limit") or len(items) or 15)
+        page_count = int(data.get("pageCount") or 1)
+        total = int(data.get("total") or len(items))
+        if page > page_count and not items:
+            return {"list": [], "page": page, "pagecount": page_count, "limit": limit, "total": total, "msg": "搜索页码越界"}
+        page_count = max(page_count, page if items else 1)
+        return {
+            "list": [self._item(video) for video in items],
+            "page": int(data.get("page") or page),
+            "pagecount": page_count,
+            "limit": limit,
+            "total": total,
+        }
 
-    def _normalize_page(self, data, pg):
-        if not isinstance(data, dict):
-            data = {"list": data if isinstance(data, list) else []}
-        if not isinstance(data.get("list"), list):
-            data["list"] = []
+    def playerContent(self, flag, pid, vipFlags):
+        parts = str(pid or "").split("|", 2)
+        if len(parts) != 3:
+            return {"parse": 0, "url": "", "msg": "无效的播放 ID"}
+        vod_id, source_index, episode_index = parts
         try:
-            page = max(1, int(pg))
-        except Exception:
-            page = 1
-        if not data.get("page"):
-            data["page"] = page
-        if not data.get("limit"):
-            data["limit"] = len(data["list"])
-        if not data.get("pagecount"):
-            data["pagecount"] = page + 1 if data["list"] else page
-        return data
+            source_index = int(source_index)
+            episode_index = int(episode_index)
+        except ValueError:
+            return {"parse": 0, "url": "", "msg": "无效的播放 ID"}
+        data, vod = self._detail_data(vod_id)
+        if not vod:
+            return {"parse": 0, "url": "", "msg": "详情接口请求失败"}
+        lines = self._parse_lines(vod)
+        if not (0 <= source_index < len(lines)):
+            return {"parse": 0, "url": "", "msg": "无效的播放线路序号"}
+        source_code, episodes = lines[source_index]
+        if not (1 <= episode_index <= len(episodes)):
+            return {"parse": 0, "url": "", "msg": "无效的播放集数序号"}
+        token = episodes[episode_index - 1][1]
+        real = self._decode_url(token, source_code)
+        if real:
+            headers = {"User-Agent": self.ua}
+            if source_code == "PAN1":
+                headers.update({"X-Client": self.x_client, "web-sign": self.web_sign, "Referer": self.host + "/"})
+            return {
+                "parse": 0,
+                "url": real,
+                "header": headers,
+            }
+        reason = self._decode_reason
+        if reason == "PLATFORM_NOT_ALLOWED":
+            return {"parse": 0, "url": "", "msg": "该线路仅支持移动端 APP 观看"}
+        if reason == "LOGIN_REQUIRED":
+            return {"parse": 0, "url": "", "msg": "该线路需要登录后观看"}
+        if reason == "VIP_REQUIRED":
+            return {"parse": 0, "url": "", "msg": "该线路仅支持 VIP 用户观看"}
+        if reason and source_code == "PAN1":
+            return {"parse": 0, "url": "", "msg": reason}
+        if source_code == "PAN1":
+            return {"parse": 0, "url": "", "msg": "PAN1 播放地址解析失败，请稍后重试"}
+        if source_code == "CO4K":
+            return {"parse": 0, "url": "", "msg": "该线路仅支持移动端 APP 观看"}
+        fallback = "%s/play/%s#sid=%s&nid=%d" % (self.host, quote(str(vod_id), safe=""), quote(source_code, safe=""), episode_index)
+        return {
+            "parse": 1,
+            "jx": 0,
+            "url": fallback,
+            "header": {"User-Agent": self.ua, "Referer": self.host},
+        }
+
+    def localProxy(self, params):
+        return [404, "text/plain", b"Not Found", {}]
