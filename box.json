@@ -20,19 +20,13 @@
    "name": "短剧[py]",
    "type": 3,
    "api": "./py/shortfilm.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "changeable": 1
+   "ext": {}
   },
   {
    "key": "py_maple",
    "name": "枫叶[py]",
    "type": 3,
    "api": "./py/maple.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {}
   },
   {
@@ -40,27 +34,20 @@
    "name": "剧踪[py]",
    "type": 3,
    "api": "./py/juzong.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_hongguo",
    "name": "红果[py]",
    "type": 3,
    "api": "./py/hongguo.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_guazi",
    "name": "瓜子[py]",
    "type": 3,
    "api": "./py/guazi.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {}
   },
   {
@@ -68,90 +55,76 @@
    "name": "片库[py]",
    "type": 3,
    "api": "./py/pianku4k.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_huavod",
    "name": "华视[py]",
    "type": 3,
    "api": "./py/huavod.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_Asyouwish",
    "name": "如意[py]",
    "type": 3,
    "api": "./py/ruyishipin.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_8kvod",
    "name": "酷客[py]",
    "type": 3,
-   "api": "./py/8kvod.py"
+   "api": "./py/8kvod.py",
+   "ext": {}
   },
   {
    "key": "py_pufferfish",
    "name": "河豚[py]",
    "type": 3,
-   "api": "./py/pufferfish.py"
+   "api": "./py/pufferfish.py",
+   "ext": {}
   },
   {
    "key": "py_ppnix",
    "name": "PPnix[py]",
    "type": 3,
-   "api": "./py/ppnix.py"
+   "api": "./py/ppnix.py",
+   "ext": {}
   },
   {
    "key": "py_libvio",
    "name": "LIBVIO[py]",
    "type": 3,
    "api": "./py/libvio.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_wbbb",
    "name": "歪比巴卜[py]",
    "type": 3,
    "api": "./py/wbbb.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_kkys",
    "name": "可可追剧[py]",
    "type": 3,
    "api": "./py/kkys.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_bubuzhuiju",
    "name": "布布追剧[py]",
    "type": 3,
    "api": "./py/bubuzhuiju.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_dsystv",
    "name": "袋鼠影视[py]",
    "type": 3,
    "api": "./py/dsystv.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {
     "host": "https://dsystv.com"
    }
@@ -161,9 +134,6 @@
    "name": "雪落影视[py]",
    "type": 3,
    "api": "./py/xlys.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {
     "host": "https://v.xl.in.ua",
     "pageFmt": ""
@@ -174,9 +144,6 @@
    "name": "山楂影视[py]",
    "type": 3,
    "api": "./py/shanzha.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {}
   },
   {
@@ -184,62 +151,49 @@
    "name": "奇优影视[py]",
    "type": 3,
    "api": "./py/qiyoudy.py",
-   "searchable": 1,
-   "quickSearch": 0,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_dantatv",
    "name": "蛋挞影视[py]",
    "type": 3,
    "api": "./py/dantatv.py",
-   "searchable": 1,
-   "quickSearch": 0
+   "ext": {}
   },
   {
    "key": "py_yangguang",
    "name": "阳光影视[py]",
    "type": 3,
    "api": "./py/yangguang.py",
-   "searchable": 0,
-   "quickSearch": 0
+   "ext": {}
   },
   {
    "key": "py_saohuo",
    "name": "骚火影视[py]",
    "type": 3,
    "api": "./py/saohuo.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "changeable": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_duoduo",
    "name": "多多影视[py]",
    "type": 3,
    "api": "./py/duoduo.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "changeable": 1
+   "ext": {}
   },
   {
    "key": "py_oule",
    "name": "欧乐影院[py]",
    "type": 3,
    "api": "./py/oule.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "changeable": 1
+   "ext": {}
   },
   {
    "key": "py_juok3",
    "name": "剧OK[py]",
    "type": 3,
    "api": "./py/juok3.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "changeable": 1
+   "ext": {}
   },
   {
    "key": "1",
@@ -271,8 +225,7 @@
    "style": {
     "type": "rect",
     "ratio": 1.33
-   },
-   "changeable": 1
+   }
   },
   {
    "key": "2",
@@ -283,7 +236,7 @@
    "name": "番茄动漫[py]",
    "type": 3,
    "api": "./py/fqdm.py",
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "3",
@@ -293,126 +246,91 @@
    "key": "py_高清电影",
    "name": "高清电影[py]",
    "type": 3,
-   "api": "./py/高清电影.py"
+   "api": "./py/高清电影.py",
+   "ext": {}
   },
   {
    "key": "py_金牌影院",
    "name": "金牌影院[py]",
    "type": 3,
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "api": "./py/goldmedal.py",
-   "order_num": 5,
-   "ext": ""
+   "ext": {}
   },
   {
    "key": "py_奇优动漫",
    "name": "奇优动漫[py]",
    "type": 3,
    "api": "./py/奇优动漫.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "order_num": 5,
-   "ext": ""
+   "ext": {}
   },
   {
    "key": "py_粤漫动漫",
    "name": "粤漫动漫[py]",
    "type": 3,
    "api": "./py/粤漫.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "order_num": 5,
-   "ext": ""
+   "ext": {}
   },
   {
    "key": "py_jieyingshi",
    "name": "界影视[py]",
    "type": 3,
    "api": "./py/jieyingshi.py",
-   "searchable": 1,
-   "quickSearch": 0,
-   "filterable": 0,
-   "changeable": 0
+   "ext": {}
   },
   {
    "key": "py_aigua",
    "name": "爱瓜TV[py]",
    "type": 3,
    "api": "./py/aigua.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "order_num": 5,
-   "ext": ""
+   "ext": {}
   },
   {
    "key": "py_guowaiju",
    "name": "国外剧情[py]",
    "type": 3,
    "api": "./py/guowaiju.py",
-   "quickSearch": 1,
-   "searchable": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "py_偷乐",
    "name": "偷乐短剧[py]",
    "type": 3,
    "api": "./py/偷乐短剧.py",
-   "searchable": 1,
-   "changeable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_嗨皮",
    "name": "嗨皮影视[py]",
    "type": 3,
    "api": "./py/嗨皮影视.py",
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_云端",
    "name": "云端影视[py]",
    "type": 3,
    "api": "./py/云端影视.py",
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_云速",
    "name": "云速影视[py]",
    "type": 3,
    "api": "./py/云速影视.py",
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_农牧",
    "name": "农牧影视[py]",
    "type": 3,
    "api": "./py/农民影视.py",
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_文才",
    "name": "文才影视[py]",
    "type": 3,
    "api": "./py/文才影视.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
    "ext": {
     "site": "https://www.hkybqufgh.com,https://www.sizhengxt.com,https://0996zp.com,https://9zhoukj.com/,https://www.sizhengxt.com,https://www.tjrongze.com,https://www.jiabaide.cn,https://cqzuoer.com"
    }
@@ -422,9 +340,7 @@
    "name": "4KAV[py]",
    "type": 3,
    "api": "./py/4KAV.py",
-   "quickSearch": 1,
-   "searchable": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "4",
@@ -557,16 +473,13 @@
    "key": "360",
    "name": "360 | 采集",
    "type": 1,
-   "api": "https://360zy.com/api.php/provide/vod/",
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://360zy.com/api.php/provide/vod/"
   },
   {
    "key": "豆瓣",
    "name": "豆瓣 | 采集",
    "type": 1,
-   "api": "https://caiji.dbzy5.com/api.php/provide/vod/",
-   "quickSearch": 1
+   "api": "https://caiji.dbzy5.com/api.php/provide/vod/"
   },
   {
    "key": "创享",
@@ -578,154 +491,103 @@
    "key": "索尼",
    "name": "索尼 | 采集 ",
    "type": 1,
-   "api": "https://suoniapi.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://suoniapi.com/api.php/provide/vod/"
   },
   {
    "key": "量子",
    "name": "量子 | 采集",
    "type": 1,
-   "api": "https://cj.lziapi.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://cj.lziapi.com/api.php/provide/vod/"
   },
   {
    "key": "非凡",
    "name": "非凡 | 采集",
    "type": 1,
-   "api": "https://cj.ffzyapi.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://cj.ffzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "无尽",
    "name": "无尽 | 采集",
    "type": 1,
-   "api": "https://api.wujinapi.net/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://api.wujinapi.net/api.php/provide/vod/"
   },
   {
    "key": "金鹰",
    "name": "金鹰 | 采集",
    "type": 1,
-   "api": "https://jyzyapi.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://jyzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "新浪",
    "name": "新浪 | 采集",
    "type": 1,
-   "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/"
   },
   {
    "key": "速播",
    "name": "速播 | 采集",
    "type": 1,
-   "api": "https://subocaiji.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://subocaiji.com/api.php/provide/vod/"
   },
   {
    "key": "优质",
    "name": "优质 | 采集",
    "type": 1,
-   "api": "https://api.yyzy-tv.vip/inc/apijson.php",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://api.yyzy-tv.vip/inc/apijson.php"
   },
   {
    "key": "樱花",
    "name": "樱花 | 采集",
    "type": 1,
-   "api": "https://m3u8.apiyhzy.com/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1
+   "api": "https://m3u8.apiyhzy.com/api.php/provide/vod/"
   },
   {
    "key": "黑木耳",
    "name": "黑木耳 | 采集",
    "type": 1,
-   "api": "https://json02.heimuer.xyz/api.php/provide/vod/",
-   "quickSearch": 1
+   "api": "https://json02.heimuer.xyz/api.php/provide/vod/"
   },
   {
    "key": "电影天堂",
    "name": "天堂 | 采集",
    "type": 1,
-   "api": "http://caiji.dyttzyapi.com/api.php/provide/vod/",
-   "searchable": 1,
-   "quickSearch": 0,
-   "filterable": 0,
-   "changeable": 0
+   "api": "http://caiji.dyttzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "ikun",
    "name": "ikun | 采集",
    "type": 1,
-   "api": "https://ikunzyapi.com/api.php/provide/vod/",
-   "playerType": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://ikunzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "暴風",
    "name": "暴風 | 采集",
    "type": 1,
-   "api": "https://bfzyapi.com/api.php/provide/vod/",
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://bfzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "旺旺",
    "name": "旺旺 | 采集",
    "type": 1,
-   "api": "https://api.wwzy.tv/api.php/provide/vod/",
-   "playerType": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://api.wwzy.tv/api.php/provide/vod/"
   },
   {
    "key": "艾旦",
    "name": "艾旦 | 采集",
    "type": 1,
-   "ext": {
-    "proxy": "proxy"
-   },
-   "api": "https://www.lovedan.net/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://www.lovedan.net/api.php/provide/vod/"
   },
   {
    "key": "四个圈",
    "name": "四圈 | 采集",
    "type": 1,
-   "api": "https://pg.fenwe078.cf/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://pg.fenwe078.cf/api.php/provide/vod/"
   },
   {
    "key": "茅台",
    "name": "茅台 | 采集",
    "type": 1,
-   "api": "https://mtzy.me/api.php/provide/vod/",
-   "quickSearch": 1,
-   "searchable": 1,
-   "changeable": 1
+   "api": "https://mtzy.me/api.php/provide/vod/"
   },
   {
    "key": "6",
@@ -735,24 +597,20 @@
    "key": "py_YYMP3",
    "name": "YYMP3[py]",
    "type": 3,
-   "api": "./py/yymp3.py"
+   "api": "./py/yymp3.py",
+   "ext": {}
   },
   {
    "key": "js_KTV歌厅",
    "name": "KTV歌厅",
    "type": 3,
    "api": "./lib/drpy2.min.js",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
-   "order_num": 0,
    "ext": "./js/drpy2.js"
   },
   {
    "key": "直播转点播",
    "name": "电视┃直播",
    "type": 3,
-   "searchable": 0,
    "api": "./lib/live2vod.js",
    "ext": "./lib/feimaolive.json"
   },
@@ -765,17 +623,14 @@
    "name": "MiFun｜动漫",
    "type": 3,
    "api": "./py/mifun.py",
-   "quickSearch": 1,
-   "filterable": 1,
-   "playerType": 2
+   "ext": {}
   },
   {
    "key": "py_yinhuaone",
    "name": "樱花｜动漫",
    "type": 3,
    "api": "./py/yinhuaone.py",
-   "quickSearch": 1,
-   "filterable": 1
+   "ext": {}
   },
   {
    "key": "8",
