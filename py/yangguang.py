@@ -7,6 +7,7 @@ TVBox / Hipy / T4 / DrPy Python 爬虫源
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote
@@ -27,6 +28,10 @@ class Spider(BaseSpider):
           '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36')
     TIMEOUT_MS = 15000
     SEARCH_LIMIT = 50
+    # 瞬时网络错误（连接失败/读超时等）重试次数与间隔（秒）。
+    # 服务端明确返回的 HTTP 4xx/5xx 不重试，避免对故障服务器加码。
+    NET_RETRIES = 1
+    NET_RETRY_DELAY = 1.0
 
     CATEGORIES = [
         {'type_id': 'dying', 'type_name': '电影'},
@@ -85,6 +90,7 @@ class Spider(BaseSpider):
             'Accept-Language': 'zh-CN,zh;q=0.9',
         }
         self._filter_cache = {}
+        self._live_filter_failed = False
 
     def getName(self):
         return '阳光影视'
@@ -93,6 +99,9 @@ class Spider(BaseSpider):
         self.host = self.HOST
         self.headers['Referer'] = self.host + '/'
         self._filter_cache = {}
+        # 动态筛选区抓取失败过一次后本次会话不再重试，避免慢站/故障站
+        # 场景下每次 homeContent 都串行叠加多次分类页请求的超时等待。
+        self._live_filter_failed = False
 
     def destroy(self):
         # self.net 由宿主管理，不能在爬虫中关闭。
@@ -110,11 +119,10 @@ class Spider(BaseSpider):
     # ------------------------------------------------------------------ #
     # 网络
     # ------------------------------------------------------------------ #
-    def _call_net(self, url, headers=None, timeout=15):
-        opts_headers = dict(self.headers)
-        if headers:
-            opts_headers.update(headers)
+    def _is_http_error(self, exc):
+        return isinstance(exc, RuntimeError) and exc.args and str(exc.args[0]).startswith('HTTP ')
 
+    def _call_net_once(self, url, opts_headers, timeout):
         net = getattr(self, 'net', None)
         if net is not None and hasattr(net, 'req'):
             response = net.req(url, {'headers': opts_headers, 'timeout': int(timeout * 1000)})
@@ -142,7 +150,12 @@ class Spider(BaseSpider):
 
         legacy_fetch = getattr(self, 'fetch', None)
         if callable(legacy_fetch):
-            response = legacy_fetch(url, headers=opts_headers, timeout=timeout)
+            try:
+                response = legacy_fetch(url, headers=opts_headers, timeout=timeout)
+            except Exception as exc:
+                # fetch 可能抛 requests 超时/连接等非 RuntimeError 异常；
+                # 统一包装为 RuntimeError，交给上层重试逻辑处理。
+                raise RuntimeError('请求失败: %s' % exc) from exc
             code = int(getattr(response, 'status_code', 0) or 0)
             if not 200 <= code < 300:
                 raise RuntimeError('HTTP %d' % code)
@@ -165,6 +178,23 @@ class Spider(BaseSpider):
         if not 200 <= code < 300:
             raise RuntimeError('HTTP %d' % code)
         return body.decode('utf-8', 'replace')
+
+    def _call_net(self, url, headers=None, timeout=15):
+        opts_headers = dict(self.headers)
+        if headers:
+            opts_headers.update(headers)
+        last = None
+        for attempt in range(self.NET_RETRIES + 1):
+            try:
+                return self._call_net_once(url, opts_headers, timeout)
+            except RuntimeError as exc:
+                # 仅在瞬时网络错误（连接失败/读超时等）时重试；
+                # 服务端明确返回的 HTTP 4xx/5xx 不重试。
+                last = exc
+                if self._is_http_error(exc) or attempt >= self.NET_RETRIES:
+                    raise
+                time.sleep(self.NET_RETRY_DELAY)
+        raise last
 
     def _get(self, url, headers=None, timeout=15):
         text = self._call_net(url, headers=headers, timeout=timeout)
@@ -359,13 +389,21 @@ class Spider(BaseSpider):
 
     def _filters(self):
         result = {}
+        # 动态筛选区抓取失败过一次后本次会话降级为静态筛选，不再重试，
+        # 避免站点故障时每次 homeContent 都串行叠加 5 次分类页请求超时。
+        skip_live = self._live_filter_failed
         for cat in self.CATEGORIES:
             tid = cat['type_id']
             if tid not in self._filter_cache:
-                try:
-                    self._filter_cache[tid] = self._live_filters(tid)
-                except Exception:
+                if skip_live:
                     self._filter_cache[tid] = self._static_filters(tid)
+                else:
+                    try:
+                        self._filter_cache[tid] = self._live_filters(tid)
+                    except Exception:
+                        self._live_filter_failed = True
+                        self._filter_cache[tid] = self._static_filters(tid)
+                        skip_live = True
             result[tid] = self._filter_cache[tid]
         return result
 

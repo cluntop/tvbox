@@ -289,19 +289,51 @@ class Spider(BaseSpider):
             self._sess = _rq.Session()
         return self._sess
 
+    def _get_session(self):
+        """任意模式下的有状态会话: 注入 net 时新建一个 requests.Session,
+        否则复用自持 _sess。"""
+        net = getattr(self, "net", None)
+        if net is not None and hasattr(net, "req"):
+            s = getattr(self, "_sess2", None)
+            if s is None:
+                import requests as _rq
+                s = _rq.Session()
+                self._sess2 = s
+            return s
+        return self._session()
+
     def _call_net(self, url, options=None):
         """统一网络出口: 优先 App 注入的 self.net.req, 否则用自持 Session。
 
         实测 (2026-12-13): 本站对未知会话返回 403 + Set-Cookie + JS 重定向同 URL,
         同一会话携 Cookie 复访即 200。壳 fetch/post 无 Cookie 状态, 重试永远是
-        裸请求 → 永远 403; 直连路径必须自持 Session 维持 Cookie。"""
+        裸请求 → 永远 403; 直连路径必须自持 Session 维持 Cookie。
+
+        实测 (2026-12-16): 部分宿主注入的 net.req 不支持 POST (播放器 api.php
+        解析必用 POST), POST 一律降级 GET 会得到 404/405 而非真实响应; 此时
+        直接用自持会话完成 POST, 失败原因交由调用方判断。"""
         opts = dict(options or {})
+        method = str(opts.get("method") or "GET").upper()
         net = getattr(self, "net", None)
         if net is not None and hasattr(net, "req"):
-            return net.req(url, opts)
+            if method != "POST":
+                return net.req(url, opts)
+            # POST: net 契约不明(无状态 GET-only 亦可能), 优先自持会话
+            headers = opts.get("headers") or {}
+            timeout = (opts.get("timeout") or TIMEOUT_MS) / 1000.0
+            try:
+                s = self._get_session()
+                rsp = s.post(url, data=opts.get("body"), headers=headers,
+                             timeout=timeout)
+                return {"code": rsp.status_code, "content": rsp.text}
+            except Exception as e:
+                # 自持会话异常 (如沙盒网络限制) 时再回退 net
+                try:
+                    return net.req(url, opts)
+                except Exception:
+                    return {"error": "%s: %s" % (type(e).__name__, e)}
         headers = opts.get("headers") or {}
         timeout = (opts.get("timeout") or TIMEOUT_MS) / 1000.0
-        method = str(opts.get("method") or "GET").upper()
         try:
             s = self._session()
             if method == "POST":
@@ -340,13 +372,53 @@ class Spider(BaseSpider):
             if r.get("error"):
                 raise ValueError("请求失败: %s" % r["error"])
             code = r.get("code", 0)
+            body = r.get("content") or ""
+            if code == 403 and "window.location.href" in body:
+                # Cloudflare 挑战页 (Set-Cookie + JS 重定向)。注入的 net 无
+                # Cookie 状态, 裸请求永远 403 (2026-12-16 影视仓实证);
+                # 改用自持会话携 Cookie 复访同 URL, 挑战即通过。
+                s = self._get_session()
+                headers2 = dict(headers)
+                headers2.setdefault("User-Agent", UA)
+                for sub in range(4):
+                    try:
+                        rsp = s.get(url, headers=headers2,
+                                    timeout=TIMEOUT_MS / 1000.0)
+                    except Exception as e:
+                        raise ValueError("请求失败: %s: %s" % (type(e).__name__, e))
+                    sub_body = rsp.text
+                    if 200 <= rsp.status_code < 300:
+                        if VERIFY_MARK in sub_body[:4000]:
+                            raise ValueError("站点要求验证码验证，当前无法获取该数据")
+                        return sub_body
+                    # 首个响应 Set-Cookie 后才 200; 也可能再次 403 挑战/429 限流
+                    if rsp.status_code == 403 and sub < 3:
+                        import time as _t
+                        _t.sleep(2)
+                        continue
+                    if rsp.status_code == 429 and sub < 3:
+                        import time as _t
+                        _t.sleep(3 if sub else 2)
+                        continue
+                    if rsp.status_code == 403 and sub == 3:
+                        # 会话仍被拒: 可能是缺浏览器完整头, 补全后再试最后一轮
+                        headers2.update({
+                            "Accept": "text/html,application/xhtml+xml,"
+                                      "application/xml;q=0.9,*/*;q=0.8",
+                            "Sec-Fetch-Dest": "document",
+                            "Sec-Fetch-Mode": "navigate",
+                            "Sec-Fetch-Site": "same-origin",
+                        })
+                        sub -= 1
+                        continue
+                    raise ValueError("HTTP %s" % rsp.status_code)
             if code in (403, 429) and attempt < 3:
-                body = r.get("content") or ""
-                if code == 403 and attempt == 0 and "window.location.href" in body:
-                    # 挑战页: Cookie 已由 Session 记下, 立即携 Cookie 重访同 URL
-                    continue
-                import time as _t
-                _t.sleep(3 if attempt else 2)   # 限流窗口 / 残余 403 抖动, 退避重试
+                if code == 429:
+                    import time as _t
+                    _t.sleep(3 if attempt else 2)   # 限流窗口, 退避重试
+                else:
+                    import time as _t
+                    _t.sleep(2)                     # 残余 403 抖动, 退避重试
                 continue
             break
         if code == 429:

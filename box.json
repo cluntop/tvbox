@@ -86,6 +86,13 @@
    "ext": {}
   },
   {
+   "key": "py_Egg",
+   "name": "蛋蛋[py]",
+   "type": 3,
+   "api": "./py/ddmf.py",
+   "ext": {}
+  },
+  {
    "key": "py_ppnix",
    "name": "PPnix[py]",
    "type": 3,
@@ -130,16 +137,6 @@
    }
   },
   {
-   "key": "py_xlys",
-   "name": "雪落影视[py]",
-   "type": 3,
-   "api": "./py/xlys.py",
-   "ext": {
-    "host": "https://v.xl.in.ua",
-    "pageFmt": ""
-   }
-  },
-  {
    "key": "py_shanzha",
    "name": "山楂影视[py]",
    "type": 3,
@@ -151,13 +148,6 @@
    "name": "奇优影视[py]",
    "type": 3,
    "api": "./py/qiyoudy.py",
-   "ext": {}
-  },
-  {
-   "key": "py_dantatv",
-   "name": "蛋挞影视[py]",
-   "type": 3,
-   "api": "./py/dantatv.py",
    "ext": {}
   },
   {
@@ -476,10 +466,10 @@
    "api": "https://360zy.com/api.php/provide/vod/"
   },
   {
-   "key": "豆瓣",
-   "name": "豆瓣 | 采集",
+   "key": "ikun",
+   "name": "ikun | 采集",
    "type": 1,
-   "api": "https://caiji.dbzy5.com/api.php/provide/vod/"
+   "api": "https://ikunzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "创享",
@@ -497,19 +487,19 @@
    "key": "量子",
    "name": "量子 | 采集",
    "type": 1,
-   "api": "https://cj.lziapi.com/api.php/provide/vod/"
+   "api": "https://lzzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "非凡",
    "name": "非凡 | 采集",
    "type": 1,
-   "api": "https://cj.ffzyapi.com/api.php/provide/vod/"
+   "api": "http://api.ffzyapi.com/api.php/provide/vod/"
   },
   {
    "key": "无尽",
    "name": "无尽 | 采集",
    "type": 1,
-   "api": "https://api.wujinapi.net/api.php/provide/vod/"
+   "api": "https://api.wujinapi.me/api.php/provide/vod/"
   },
   {
    "key": "金鹰",
@@ -527,7 +517,7 @@
    "key": "速播",
    "name": "速播 | 采集",
    "type": 1,
-   "api": "https://subocaiji.com/api.php/provide/vod/"
+   "api": "https://subocj.com/api.php/provide/vod/"
   },
   {
    "key": "优质",
@@ -543,7 +533,7 @@
   },
   {
    "key": "黑木耳",
-   "name": "黑木耳 | 采集",
+   "name": "木耳 | 采集",
    "type": 1,
    "api": "https://json02.heimuer.xyz/api.php/provide/vod/"
   },
@@ -554,16 +544,10 @@
    "api": "http://caiji.dyttzyapi.com/api.php/provide/vod/"
   },
   {
-   "key": "ikun",
-   "name": "ikun | 采集",
+   "key": "暴风",
+   "name": "暴风 | 采集",
    "type": 1,
-   "api": "https://ikunzyapi.com/api.php/provide/vod/"
-  },
-  {
-   "key": "暴風",
-   "name": "暴風 | 采集",
-   "type": 1,
-   "api": "https://bfzyapi.com/api.php/provide/vod/"
+   "api": "https://apibfzy.com/api.php/provide/vod/"
   },
   {
    "key": "旺旺",
@@ -588,6 +572,90 @@
    "name": "茅台 | 采集",
    "type": 1,
    "api": "https://mtzy.me/api.php/provide/vod/"
+  },
+  {
+   "key": "巨量",
+   "name": "巨量 | 采集",
+   "type": 1,
+   "api": "https://api.juliang.live/api/provide/vod/"
+  },
+  {
+   "key": "魔都",
+   "name": "魔都 | 采集",
+   "type": 1,
+   "api": "https://caiji.moduapi.cc/api.php/provide/vod/"
+  },
+  {
+   "key": "最大",
+   "name": "最大 | 采集",
+   "type": 1,
+   "api": "https://api.zuidapi.com/api.php/provide/vod/"
+  },
+  {
+   "key": "光速",
+   "name": "光速 | 采集",
+   "type": 1,
+   "api": "https://api.guangsuapi.com/api.php/provide/vod/"
+  },
+  {
+   "key": "如意",
+   "name": "如意 | 采集",
+   "type": 1,
+   "api": "https://cj.rycjapi.com/api.php/provide/vod/"
+  },
+  {
+   "key": "极速",
+   "name": "极速 | 采集",
+   "type": 1,
+   "api": "https://jszyapicj.com/api.php/provide/vod/"
+  },
+  {
+   "key": "牛牛",
+   "name": "牛牛 | 采集",
+   "type": 1,
+   "api": "https://api.niuniuzy.me/api.php/provide/vod/"
+  },
+  {
+   "key": "百度",
+   "name": "百度 | 采集",
+   "type": 1,
+   "api": "https://api.apibdzy.com/api.php/provide/vod/"
+  },
+  {
+   "key": "百度",
+   "name": "百度 | 采集",
+   "type": 1,
+   "api": "https://api.apibdzy.com/api.php/provide/vod/"
+  },
+  {
+   "key": "红牛",
+   "name": "红牛 | 采集",
+   "type": 1,
+   "api": "https://www.hongniuzy2.com/api.php/provide/vod/"
+  },
+  {
+   "key": "虎牙",
+   "name": "虎牙 | 采集",
+   "type": 1,
+   "api": "https://www.hongniuzy2.com/api.php/provide/vod/"
+  },
+  {
+   "key": "豪华",
+   "name": "豪华 | 采集",
+   "type": 1,
+   "api": "https://hhzyapi.com/api.php/provide/vod/"
+  },
+  {
+   "key": "豪华",
+   "name": "豪华 | 采集",
+   "type": 1,
+   "api": "https://hhzyapi.com/api.php/provide/vod/"
+  },
+  {
+   "key": "鸭鸭",
+   "name": "鸭鸭 | 采集",
+   "type": 1,
+   "api": "https://cj.yayazy.net/api.php/provide/vod/"
   },
   {
    "key": "6",
@@ -1455,6 +1523,6 @@
  "danmaku": "https://127.0.0.1:9978/proxy?do=danmaku&name={name}&episode={episode}",
  "disabled_wallpaper": "./img/0.jpg",
  "wallpaper": "./img/0.jpg",
- "spider": "./jar/xs.jar",
- "logo": "./img/pg.gif"
+ "logo": "./img/pg.gif",
+ "spider": "./pg.jar"
 }
