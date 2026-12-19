@@ -2,6 +2,7 @@
 import re
 import sys
 import json
+import time
 import socket
 from urllib.parse import quote, urlparse
 from lxml import etree
@@ -16,21 +17,31 @@ sys.path.append('..')
 from base.spider import Spider
 
 class Spider(Spider):
+	# 图床可用性判定:TCP connect 级探测 + TTL 缓存。
+	# 实测(2026-12-19) vres.esadj.com / vres.enbymae.com / vres.cyscyy.com 连接超时,
+	# 103.39.111.180/184:51050 正常返回 200;原 DNS-only 检查在 fake-ip/CDN DNS 环境
+	# 下解析必成功、恒判可用,死主机永远排在首位导致海报全挂,故改为实连探测。
+	IMG_CONNECT_TIMEOUT = 3.5
+	IMG_OK_TTL = 3600
+	IMG_BAD_TTL = 300
+	SEARCH_PAGE_SIZE = 18
+
 	def getName(self): return "可可影视"
 
 	def init(self, extend=""):
 		self.host = "https://www.kkys20.com"
-		self.image_host = "https://vres.esadj.com"
+		# 首选图床取实测可达的 IP 直连源;rdul.js 刷新成功后动态源排在最前
+		self.image_hosts = ["https://103.39.111.180:51050", "https://103.39.111.184:51050", "https://vres.esadj.com", "https://vres.enbymae.com", "https://vres.cyscyy.com"]
+		self.image_host = self.image_hosts[0]
 		self.headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36", "Referer": self.host + "/"}
-		self.image_hosts = ["https://vres.esadj.com", "https://103.39.111.180:51050", "https://103.39.111.184:51050", "https://vres.enbymae.com", "https://vres.cyscyy.com"]
 		try:
-			r = self.fetch("https://vf.esadj.com/vod_pc_static_kkdy/js/rdul.js?ver=123456666", headers=self.headers, timeout=10, verify=False)
+			r = self.fetch("https://vf.esadj.com/vod_pc_static_kkdy/js/rdul.js?ver=123456666", headers=self.headers, timeout=6, verify=False)
 			if r is not None and getattr(r, "status_code", 0) == 200 and r.text and "vres." in r.text:
 				hs = re.findall(r'"(https?://[^"]+)"', r.text or "")
 				hs = [h.rstrip("/") for h in hs if "vres." in h or ":51050" in h]
 				if hs:
 					seen, uniq = set(), []
-					for h in self.image_hosts + hs:
+					for h in hs + self.image_hosts:
 						if h not in seen:
 							seen.add(h)
 							uniq.append(h)
@@ -63,7 +74,7 @@ class Spider(Spider):
 			"4": [("大陆", "中国大陆"), ("香港", "中国香港"), ("台湾", "中国台湾"), ("美国", "美国"), ("日本", "日本"), ("韩国", "韩国"), ("其他", "其他")],
 		}
 		langs = ["国语", "粤语", "英语", "日语", "韩语", "法语", "其他"]
-		years = [("2026", "2026"), ("2025", "2025"), ("2024", "2024"), ("2023", "2023"), ("2022", "2022"), ("2021", "2021"), ("2020", "2020"), ("10年代", "2010_2019"), ("00年代", "2000_2009"), ("90年代", "1990_1999"), ("80年代", "1980_1989"), ("更早", "0_1979")]
+		years = [("2027", "2027"), ("2026", "2026"), ("2025", "2025"), ("2024", "2024"), ("2023", "2023"), ("2022", "2022"), ("2021", "2021"), ("2020", "2020"), ("10年代", "2010_2019"), ("00年代", "2000_2009"), ("90年代", "1990_1999"), ("80年代", "1980_1989"), ("更早", "0_1979")]
 		sorts = {"1": [("综合", "1"), ("最新", "2"), ("最热", "3"), ("评分", "4")], "2": [("综合", "1"), ("最新", "2"), ("最热", "3"), ("评分", "4")], "3": [("综合", "1"), ("最新", "2"), ("最热", "3"), ("评分", "4")], "4": [("综合", "1"), ("最新", "2"), ("最热", "3"), ("评分", "4")], "6": [("综合", "1"), ("最新", "2"), ("最热", "3")]}
 		result = {}
 		for c in self.categories:
@@ -81,7 +92,7 @@ class Spider(Spider):
 
 	def _get(self, url):
 		try:
-			r = self.fetch(url, headers=self.headers, timeout=15, verify=False)
+			r = self.fetch(url, headers=self.headers, timeout=20, verify=False)
 			r.encoding = "utf-8"  # 站点固定 UTF-8;apparent_encoding 探测很慢且多余
 			return r.text
 		except Exception:
@@ -106,43 +117,54 @@ class Spider(Spider):
 			except Exception:
 				pass
 			return u
+		# 站内相对路径直接交给 _img 选活图床,不与硬编码 image_host 预拼接
 		if u.startswith("/"):
-			return self._img(self.image_host + u)
-		return self._img(self.image_host + "/" + u.lstrip("/"))
+			return self._img(u)
+		return self._img("/" + u.lstrip("/"))
 
-	def _img_ok_host(self, host_url):
+	def _host_alive(self, host_url):
+		# TCP 实连判定 + TTL 缓存:正结果长缓存,负结果短缓存定期重试
 		try:
-			if host_url in self._img_ok:
-				return self._img_ok[host_url]
-			host = urlparse(host_url).hostname or ""
-			if not host:
-				return False
-			try:
-				ips = socket.gethostbyname_ex(host)[2] or []
-			except Exception:
-				self._img_ok[host_url] = True
-				return True
-			if not ips:
-				self._img_ok[host_url] = True
-				return True
-			ok = any(ip and not ip.startswith("127.") for ip in ips)
-			self._img_ok[host_url] = ok
-			return ok
+			cached = self._img_ok.get(host_url)
+			now = time.time()
+			if cached:
+				ok, ts = cached
+				if now - ts < (self.IMG_OK_TTL if ok else self.IMG_BAD_TTL):
+					return ok
 		except Exception:
-			return True
+			cached = None
+		ok = False
+		try:
+			u = urlparse(host_url)
+			host = u.hostname or ""
+			port = u.port or (443 if u.scheme == "https" else 80)
+			if host:
+				s = socket.create_connection((host, port), timeout=self.IMG_CONNECT_TIMEOUT)
+				s.close()
+				ok = True
+		except Exception:
+			ok = False
+		try:
+			self._img_ok[host_url] = (ok, time.time())
+		except Exception:
+			pass
+		return ok
 
 	def _img(self, url):
 		try:
-			path = urlparse(url).path or ""
+			u = url or ""
+			if u.startswith("//"): u = "https:" + u
+			path = urlparse(u).path or ""
 			if not path:
 				return url
 			for h in (getattr(self, "image_hosts", None) or [getattr(self, "image_host", "")]):
 				try:
+					h = (h or "").rstrip("/")
 					if not h:
 						continue
-					if not self._img_ok_host(h):
+					if not self._host_alive(h):
 						continue
-					return h.rstrip("/") + path
+					return h + path
 				except Exception:
 					continue
 			return url
@@ -157,18 +179,25 @@ class Spider(Spider):
 
 	def _playable(self, url):
 		# 播放页是否内嵌可直接播放的 m3u8/mp4(否则为 APP 专属线路)。
-		# 光有 URL 不够——部分 CDN(如 vip.ffzy-plays.com)会 403,需带播放器同款 headers 实测出流
-		h = self._get(url)
-		if not h: return False
+		# 光有 URL 不够——部分 CDN(如 vip.ffzy-plays.com)会 403,需带播放器同款 headers 实测出流。
+		# 探测超时从页而取收紧:详情页首屏要串行探测多条线路,不能按整页 20s 预算
+		try:
+			r = self.fetch(url, headers=self.headers, timeout=10, verify=False)
+			h = r.text
+		except Exception:
+			return False
 		m = re.search(r'playSource\s*=\s*\{[^}]*?src:\s*"([^"]+)"', h) or \
 			re.search(r'https?://[^\s"\'<>]+\.(?:m3u8|mp4|flv|mkv|webm)[^\s"\'<>]*', h)
 		if not m: return False
 		u = self._fix(m.group(1))
 		header = {"User-Agent": self.headers["User-Agent"], "Referer": self._referer(u)}
 		try:
-			r = self.fetch(u, headers=header, timeout=8, verify=False, stream=True)
-			head = r.raw.read(16).decode('utf-8', 'ignore').lstrip().lower()
-			r.close()
+			r = self.fetch(u, headers=header, timeout=6, verify=False, stream=True)
+			try:
+				head = r.raw.read(16).decode('utf-8', 'ignore').lstrip().lower()
+			finally:
+				try: r.close()
+				except Exception: pass
 			return r.status_code == 200 and bool(head) and not head.startswith('<')
 		except Exception:
 			return False
@@ -277,9 +306,10 @@ class Spider(Spider):
 			if len(tags) > 2: vod["vod_type"] = "/".join(tags[2:])
 		lines = self._play_lines(tree)
 		if not lines: return result
-		# 只探测少量线路的首集;非直连线路仍保留给 App 手动切换,不放过多网络请求。
+		# 只探测首集;首选线路不可播时依次尝试备选,上限 5 条线路,
+		# 其余非直连线路仍保留给壳端手动切换,不放过多网络请求。
 		if not self._playable(lines[0][1][0].split('$', 1)[1]):
-			for i in range(1, min(len(lines), 8)):
+			for i in range(1, min(len(lines), 5)):
 				if self._playable(lines[i][1][0].split('$', 1)[1]):
 					lines.insert(0, lines.pop(i))
 					break
@@ -290,12 +320,16 @@ class Spider(Spider):
 
 	def searchContent(self, key, quick, pg="1"):
 		k = quote(key)
-		items = []
+		try:
+			page = int(pg or 1)
+		except (TypeError, ValueError):
+			page = 1
+		items, total = [], 0
 		h = self._get(f"{self.host}/search?k={k}")
 		m = re.search(r'name="t"\s+value="([^"]+)"', h or "")
 		if m:
 			url = f"{self.host}/search?k={k}&t={quote(m.group(1))}"
-			if pg and pg != "1": url += f"&page={pg}"
+			if page > 1: url += f"&page={page}"
 			h2 = self._get(url)
 			if h2:
 				tree = self._html(h2)
@@ -307,7 +341,18 @@ class Spider(Spider):
 						if not name: continue
 						pic = (a.xpath('.//img[not(contains(@data-original,"logo_placeholder"))]/@data-original') or [""])[0]
 						items.append({"vod_id": m2.group(1), "vod_name": name, "vod_pic": self._pic(pic)})
-		return {"list": items, "page": int(pg or 1)}
+				# “找到 N 部”换算总页数;无计数时退化为翻页链接探测
+				mt = re.search(r'找到\s*(?:<span[^>]*>)?\s*(\d+)\s*(?:</span>)?\s*部', h2)
+				if mt:
+					try: total = int(mt.group(1))
+					except Exception: total = 0
+		if total:
+			pagecount = max(page, -(-total // self.SEARCH_PAGE_SIZE))
+		elif items and re.search(r'[?&]page=\d+', h2 or ""):
+			pagecount = page + 1
+		else:
+			pagecount = page
+		return {"list": items, "page": page, "pagecount": pagecount, "limit": len(items), "total": total}
 
 	def playerContent(self, flag, id, vipFlags):
 		url = self._fix(id)
