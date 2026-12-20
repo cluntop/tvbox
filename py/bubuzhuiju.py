@@ -4,6 +4,9 @@
 #  目标站: 布布追剧 API（原站已迁移，接入多多追剧线路合集，见 SITE_HOSTS）
 #  注入九秘: 临, 兵, 斗, 者, 皆, 阵, 前
 #  解码: 纯Python重建WASM签名（SHA-256 of finger/.../v=1）
+#  2026-12-19 修复: web-sign 更正为 ddtvf65f3a83d8d9ad6f（原 d6d9 全站 456）;
+#  decode 响应解析改为字段语义（code/msg/url）; 详情/分类/搜索补全分页与线路展示名;
+#  playerContent 直传线路令牌，逐线路解码，限制线路提示切换。
 # ============================================================
 import sys, re, json, base64, html as html_module, os, threading, time, hashlib
 from urllib.parse import quote, unquote, urljoin, urlparse
@@ -25,7 +28,7 @@ DECODE_SK = "WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d
 API_HEADERS = {
     "Accept": "application/json",
     "X-Client": "8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a",
-    "web-sign": "ddtvf65f3a83d6d9ad6f",
+    "web-sign": "ddtvf65f3a83d8d9ad6f",
 }
 SITE_HOSTS = [
     "https://323433ssdfd.top",
@@ -40,6 +43,7 @@ FALLBACK_CLASSES = [
     {"type_id": "4", "type_name": "综艺"},
 ]
 CATE_NAME = {"1": "电影", "2": "剧集", "3": "动漫", "4": "综艺"}
+LIMIT_REASONS = {"PLATFORM_NOT_ALLOWED", "LOGIN_REQUIRED", "VIP_REQUIRED"}
 
 
 class Spider(BaseSpider):
@@ -91,6 +95,8 @@ class Spider(BaseSpider):
                 d = r.json()
                 if not isinstance(d, dict):
                     raise RuntimeError("bad-json")
+                if d.get("code") != 200:
+                    raise RuntimeError("api-code-%s-%s" % (d.get("code"), d.get("msg")))
                 self.host = h
                 return d
             except Exception as e:
@@ -195,54 +201,70 @@ class Spider(BaseSpider):
                         break
                     sh += 7
                 fields[fno] = v
+            elif wt == 1:
+                i += 8
+            elif wt == 5:
+                i += 4
             else:
                 break
         return fields
 
-    def decode_url(self, code, flag):
-        key = (code, flag)
-        if key in self.cache:
-            return self.cache[key]
-        body = self._build_decode_request(code, flag)
+    def _decode_token(self, token, flag):
+        """返回 (url, reason)。url 非空为解码成功；reason 为线路限制/失败原因。"""
+        body = self._build_decode_request(token, flag)
         msg = None
         for h in self.hosts:
             try:
                 if self.session is not None:
                     r = self.session.post(h + "/api.php/web/decode/url",
                                           data=body,
-                                          headers={"Content-Type": "application/x-protobuf"},
+                                          headers={"Content-Type": "application/x-protobuf",
+                                                   "Accept": "application/x-protobuf"},
                                           timeout=20)
                 elif requests is not None and hasattr(requests, "post"):
                     headers = dict(self.headers)
                     headers["Content-Type"] = "application/x-protobuf"
+                    headers["Accept"] = "application/x-protobuf"
                     r = requests.post(h + "/api.php/web/decode/url",
                                       data=body, headers=headers, timeout=20)
                 else:
-                    return ""
+                    return "", "requests 库不可用"
                 if r.status_code != 200:
                     raise RuntimeError("http-status-%d" % r.status_code)
                 fields = self._parse_proto(r.content)
-                got = False
-                for k, v in fields.items():
-                    if isinstance(v, bytes) and b"http" in v:
-                        idx = v.index(b"http")
-                        m3u8 = v[idx:].decode("utf-8", "replace").rstrip("\x00")
-                        self.host = h
-                        self.cache[key] = m3u8
-                        return m3u8
-                got = True
-                m = fields.get(2) if isinstance(fields.get(2), bytes) else None
-                if not m:
-                    m = fields.get(3) if isinstance(fields.get(3), bytes) else None
-                if m:
-                    msg = m.decode("utf-8", "replace")
-                if got:
-                    break
+                code = fields.get(1)
+                reason = fields.get(2)
+                if isinstance(reason, bytes):
+                    reason = reason.decode("utf-8", "replace")
+                data = fields.get(3)
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", "replace").strip()
+                else:
+                    data = ""
+                # 成功：code==1 且带 url；或无 code 但直接返回 url（站点兼容形态）
+                if (code == 1 or code is None) and data.startswith("http"):
+                    self.host = h
+                    return data, ""
+                if reason and reason in LIMIT_REASONS:
+                    return "", reason
+                if data.startswith("http"):
+                    return data, ""
+                if reason:
+                    return "", reason
+                return "", "decode code %s" % code
             except Exception as e:
                 msg = str(e)
-        if msg:
-            print(f"[解码失败] {msg}")
-        return ""
+        return "", msg or "decode-failed"
+
+    def decode_url(self, code, flag):
+        """兼容旧调用：返回解码后的播放地址，失败返回空串。"""
+        key = (code, flag)
+        if key in self.cache:
+            return self.cache[key]
+        url, _ = self._decode_token(code, flag)
+        if url:
+            self.cache[key] = url
+        return url
 
     # ---------- 首页 ----------
     def homeContent(self, filter):
@@ -312,6 +334,7 @@ class Spider(BaseSpider):
                 "vod_remarks": it.get("vod_remarks") or "",
             })
         page = int(pg or 1)
+        # 站点 pageCount 常为 1 但翻页仍有数据：以"本页有数据"判定是否可能还有下一页
         has_more = len(items) >= 18
         return {"list": videos, "page": page, "pagecount": page + 1 if has_more else page, "limit": 24, "total": page * 24 if has_more else (page - 1) * 24 + len(items)}
 
@@ -333,47 +356,134 @@ class Spider(BaseSpider):
         items = d.get("data") or []
         detail = {}
         if items:
-            detail = self._parse_detail(items[0])
+            detail = self._parse_detail(items[0], d.get("vodplayer") or [])
         return {"list": [detail] if detail else []}
 
-    def _parse_detail(self, item):
-        vod_id = item.get("vod_id")
+    def _as_text(self, value):
+        """站点部分字段（vod_area/vod_class）返回数组，TVBox 契约要求字符串。"""
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(x) for x in value if x not in (None, ""))
+        return str(value)
+
+    def _parse_detail(self, item, vodplayer=None):
         play_from = item.get("vod_play_from") or ""
         play_url = item.get("vod_play_url") or ""
+        # 站点 vodplayer 提供线路展示名（from -> show），缺失时回退原始代号
+        name_map = {}
+        for p in vodplayer or []:
+            code = str(p.get("from") or "").strip()
+            show = str(p.get("show") or "").strip()
+            if code and show:
+                name_map[code] = show
         return {
-            "vod_id": str(vod_id),
+            "vod_id": str(item.get("vod_id")),
             "vod_name": item.get("vod_name") or "",
             "vod_pic": self._fix_pic(item.get("vod_pic")),
             "vod_remarks": item.get("vod_remarks") or "",
             "vod_content": self._clean_title(item.get("vod_content") or ""),
             "vod_year": item.get("vod_year") or "",
-            "vod_actor": item.get("vod_actor") or "",
-            "vod_director": item.get("vod_director") or "",
-            "vod_area": item.get("vod_area") or "",
+            "vod_actor": self._as_text(item.get("vod_actor")),
+            "vod_director": self._as_text(item.get("vod_director")),
+            "vod_area": self._as_text(item.get("vod_area")),
+            "vod_class": self._as_text(item.get("vod_class")),
             "vod_play_from": play_from,
             "vod_play_url": play_url,
         }
 
     # ---------- 播放 ----------
+    def _flag_name(self, flag):
+        """flag 可能是线路代号，也可能是 '代号$vod_id$集数' 组合。"""
+        return flag.split("$", 1)[0].strip() if flag else flag
+
+    def _detail_of(self, vod_id):
+        d = self._get_json("/api.php/web/vod/get_detail", params={"vod_id": str(vod_id)})
+        items = d.get("data") or []
+        return items[0] if items else None
+
     def playerContent(self, flag, id, vipFlags=None):
         try:
-            if not id:
-                return {"parse": 0, "url": "", "header": {}}
-            m3u8 = self.decode_url(id, flag)
-            if not m3u8:
-                return {"parse": 0, "url": id, "header": {}}
-            hdrs = {"User-Agent": self.headers["User-Agent"]}
-            if m3u8.startswith("http"):
-                hdrs["Referer"] = self._ref_host(m3u8)
-            return {"parse": 0, "url": m3u8, "header": hdrs}
+            return self._playerContent_inner(flag, id, vipFlags)
         except Exception as e:
             print(f"[斗字秘] playerContent治愈: {e}")
-            return {"parse": 0, "url": id, "header": {}}
+            return {"parse": 0, "url": id or "", "header": {}}
+
+    def _playerContent_inner(self, flag, id, vipFlags=None):
+        if not id:
+            return {"parse": 0, "url": "", "header": {}}
+        flag_code = self._flag_name(flag)
+        token = str(id)
+        # 兼容 "代号$播放值" 组合形式：代号用于选线路，播放值用于解码
+        if "$" in flag:
+            parts = flag.split("$")
+            if len(parts) >= 2 and parts[0].strip():
+                flag_code = parts[0].strip()
+                if len(parts) >= 3 and parts[1].strip().isdigit():
+                    token = parts[2].strip()
+                elif len(parts) >= 2 and parts[1].strip():
+                    token = parts[1].strip()
+
+        url, reason = self._decode_token(token, flag_code)
+        if url:
+            hdrs = {"User-Agent": self.headers["User-Agent"]}
+            if url.startswith("http"):
+                hdrs["Referer"] = self._ref_host(url)
+            return {"parse": 0, "url": url, "header": hdrs}
+
+        if reason in LIMIT_REASONS:
+            tips = {
+                "PLATFORM_NOT_ALLOWED": "该线路仅支持移动端APP观看，请切换其它线路",
+                "LOGIN_REQUIRED": "该线路需要登录后观看，请切换其它线路",
+                "VIP_REQUIRED": "该线路仅支持VIP用户观看，请切换其它线路",
+            }
+            return {"parse": 0, "url": "", "msg": tips.get(reason, reason)}
+        # 解码失败：尝试同作品其它线路，避免单线路故障直接判死
+        alt = self._try_alt_line(flag_code, token, reason)
+        if alt:
+            return alt
+        return {"parse": 0, "url": "", "msg": "播放地址解析失败：%s" % (reason or "未知")}
+
+    def _try_alt_line(self, flag_code, token, reason):
+        """当前线路解码失败时，用同作品其它线路的令牌重试一次。"""
+        try:
+            vod_id = self._vod_id_of_token(token)
+            if not vod_id:
+                return None
+            item = self._detail_of(vod_id)
+            if not item:
+                return None
+            froms = (item.get("vod_play_from") or "").split("$$$")
+            urls = (item.get("vod_play_url") or "").split("$$$")
+            for idx, code in enumerate(froms):
+                code = code.strip()
+                if not code or code == flag_code or idx >= len(urls):
+                    continue
+                eps = urls[idx].split("#")
+                if not eps:
+                    continue
+                name, _, tk = eps[0].rpartition("$")
+                if not tk:
+                    continue
+                url, r2 = self._decode_token(tk, code)
+                if url:
+                    hdrs = {"User-Agent": self.headers["User-Agent"]}
+                    if url.startswith("http"):
+                        hdrs["Referer"] = self._ref_host(url)
+                    return {"parse": 0, "url": url, "header": hdrs}
+        except Exception as e:
+            print(f"[斗字秘] 备用线路重试异常: {e}")
+        return None
+
+    def _vod_id_of_token(self, token):
+        """从播放令牌中提取作品ID（令牌常以 代号- 或 代号_ 开头，此处尽力解析）。"""
+        m = re.match(r"^[A-Za-z0-9]+[-_](\d+)", token or "")
+        return m.group(1) if m else None
 
     # ---------- 搜索 ----------
-    def _searchContent_raw(self, key, quick, pg="1"):
+    def searchContent(self, key, quick, pg="1"):
         try:
-            d = self._get_json("/api.php/web/search/index", params={"wd": key})
+            d = self._get_json("/api.php/web/search/index", params={"wd": key, "page": int(str(pg) or 1), "limit": 15})
             items = d.get("data") or []
             videos = []
             for it in items:
@@ -383,7 +493,9 @@ class Spider(BaseSpider):
                     "vod_pic": self._fix_pic(it.get("vod_pic")),
                     "vod_remarks": it.get("vod_remarks") or "",
                 })
-            return {"list": videos, "page": int(pg) if str(pg).isdigit() else 1, "pagecount": 1}
+            page = int(str(pg) or 1)
+            has_more = len(items) >= 15
+            return {"list": videos, "page": page, "pagecount": page + 1 if has_more else page, "limit": 15, "total": page * 15 if has_more else (page - 1) * 15 + len(items)}
         except Exception as e:
             print(f"[皆字秘] searchContent治愈: {e}")
             return {"list": [], "page": 1}
@@ -421,24 +533,3 @@ class Spider(BaseSpider):
         except Exception as e:
             print(f"[前字秘] homeVideoContent治愈: {e}")
             return {"list": []}
-
-    def searchContent(self, key, quick, pg="1"):
-        data = self._searchContent_raw(key, quick, pg)
-        return self._normalize_page(data, pg)
-
-    def _normalize_page(self, data, pg):
-        if not isinstance(data, dict):
-            data = {"list": data if isinstance(data, list) else []}
-        if not isinstance(data.get("list"), list):
-            data["list"] = []
-        try:
-            page = max(1, int(pg))
-        except Exception:
-            page = 1
-        if not data.get("page"):
-            data["page"] = page
-        if not data.get("limit"):
-            data["limit"] = len(data["list"])
-        if not data.get("pagecount"):
-            data["pagecount"] = page + 1 if data["list"] else page
-        return data

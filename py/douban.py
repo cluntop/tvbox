@@ -78,9 +78,12 @@ class Spider(Spider):
         pic = item.get("pic", {})
         if pic and pic.get("normal"):
             pic_url = pic["normal"] + PIC_SUFFIX
+        # 纯导航源:vod_id 加 msearch: 前缀,影视仓壳检测到该前缀会跳过详情,
+        # 直接拿片名去 SearchActivity 全局搜索(壳原生跳转机制)。
+        title = item.get("title", "")
         return {
-            "vod_id": str(item.get("id", "")),
-            "vod_name": item.get("title", ""),
+            "vod_id": f"msearch:{title}" if title else str(item.get("id", "")),
+            "vod_name": title,
             "vod_pic": pic_url,
             "vod_remarks": f"{typeName}评分 {rating_val}",
             "vod_year": f"{year}{region}" if year else "",
