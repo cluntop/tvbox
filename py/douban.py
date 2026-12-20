@@ -275,58 +275,10 @@ class Spider(Spider):
             return result
 
     # 只做显示+点击跳转搜索:详情不拼可播线路,只给一条“搜片名”入口。
-    # 纯导航源:详情保留元数据(导演/演员/简介/评分),播放线路给 msearch: 片名,
-    # 点集数 -> playerContent 同样回 msearch: 片名,壳原生跳转全局搜索。
-    def _detailOne(self, sid):
-        for kind in ("movie", "tv"):
-            try:
-                jo = self._fetchJo(f"{DOUBAN_API}/{kind}/{urllib.parse.quote(str(sid))}?apikey={API_KEY}")
-                if jo and jo.get("title"):
-                    return jo
-            except Exception:
-                continue
-        return None
-
+    # 纯导航源:豆瓣无播放源。卡片 vod_id 带 msearch: 前缀,壳点击直接拿片名全局搜索,
+    # 不进详情、不拼播放线路。详情入口保留但返回空,杜绝把豆瓣当播放源。
     def detailContent(self, array):
-        try:
-            sid = str((array or [""])[0]).strip()
-            if not sid:
-                return {"list": []}
-            jo = self._detailOne(sid)
-            if not jo:
-                return {"list": []}
-            pic = jo.get("pic") or {}
-            # 与 _pic 同理:签名/裸 URL 均不剥 query,只拼防盗链后缀
-            pic_url = pic.get("large") or pic.get("normal") or ""
-            if pic_url:
-                pic_url = pic_url + PIC_SUFFIX
-            rating = jo.get("rating") or {}
-            rating_val = str(rating.get("value", "")) if rating.get("value") else "暂无"
-            genres = " ".join(jo.get("genres") or [])
-            countries = "/".join(jo.get("countries") or [])
-            year = str(jo.get("year") or "")
-            directors = "/".join([d.get("name", "") for d in jo.get("directors", []) if d.get("name")])
-            actors = "/".join([a.get("name", "") for a in jo.get("actors", [])[:8] if a.get("name")])
-            title = jo.get("title", "")
-            # 类型判定兼容 movie/tv 两个字段: /movie/{id} 对剧集 id 也返回 type=tv
-            rawType = str(jo.get("type") or jo.get("subtype") or "").lower()
-            remark = f"{rating_val}分·{genres}".strip("·")
-            return {"list": [{
-                "vod_id": sid,
-                "vod_name": title,
-                "vod_pic": pic_url,
-                "type_name": "电影" if "movie" in rawType else "剧集",
-                "vod_year": year,
-                "vod_area": countries,
-                "vod_remarks": remark,
-                "vod_actor": actors,
-                "vod_director": directors,
-                "vod_content": (jo.get("intro") or "").strip(),
-                "vod_play_from": "搜片名",
-                "vod_play_url": f"搜索$msearch:{title}",
-            }]}
-        except Exception:
-            return {"list": []}
+        return {"list": []}
 
     # 豆瓣 /search 实测恒返回 5 条,且 start>0 一律空——没有真分页。
     # 这里固定只拉第 1 页(start=0),pg>1 也归一为 1,避免壳翻页拿到空结果。
@@ -364,19 +316,6 @@ class Spider(Spider):
             return {"list": videos, "page": 1, "pagecount": 1}
         except Exception:
             return {"list": [], "page": 1, "pagecount": 1}
-
-    # 纯导航源:豆瓣不提供播放。卡片/线路 vod_id 带 msearch: 前缀时壳会跳过播放直接搜索,
-    # 此入口仅作兜底:返回空 url(壳显示提示),符合"无播放源"定位。
-    def playerContent(self, flag, id, vipFlags):
-        try:
-            word = (id or "").strip()
-            if word.startswith("msearch:"):
-                word = word[8:].strip()
-            if word:
-                return {"parse": 0, "url": "", "header": {}, "msg": f"豆瓣是导航源,请搜索《{word}》"}
-            return {"parse": 0, "url": "", "header": {}, "msg": "豆瓣是导航源,不提供播放"}
-        except Exception:
-            return {"parse": 0, "url": "", "header": {}}
 
     header = {
         "Host": "frodo.douban.com",
