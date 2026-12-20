@@ -1,5 +1,5 @@
 {
-	"spider":"./pg.jar;md5;a6b79fd08215398dc52f94fa4b91d607",
+	"spider":"./pg.jar;md5;bd38d8a620cfba5e14271bc2186111b5",
 	"sites":[
 		{
 			"key": "豆瓣",
@@ -192,7 +192,7 @@
 		{"key":"HongGuo","name":"红果短剧","type":3,"api":"csp_HongGuo","searchable":1,"quickSearch":1,"changeable":1,"filterable":0,"timeout":60,
 			"playerType": 2
 		},
-		{"key":"Guazi","name":"瓜子|App","type":3,"api":"csp_Guazi","quickSearch":1, "changeable":1, "filterable":1, "timeout":60, "ext":""},
+		{"key":"Guazi","name":"瓜子|App","type":3,"api":"csp_Guazi","quickSearch":1, "changeable":1, "filterable":1, "timeout":60, "ext":{"proxy":"proxy"}},
 		{"key":"美剧迷","name":"美剧迷|网盘","type":3,"api":"csp_Meijumi", "quickSearch":1, "changeable":1, "filterable":1, "timeout":120,"ext":"./lib/tokenm.json$$$https://www.meijumi.net/$$$proxy$$$1"},
 		{"key":"WebDAV","name":"WebDAV[jar]","type":3,"api":"csp_WebDAV","searchable":1,"filterable":1,"changeable":1,"timeout":60,
 			"playerType": 2,
@@ -395,7 +395,7 @@
 			"name": "ikun",
 			"type": 1,
 			"api": "http://127.0.0.1:10079/p/0/proxy/https://ikunzyapi.com/api.php/provide/vod/?",
-			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=proxy&url=",
+			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=noproxy&url=",
 			"playerType":1,
 			"searchable": 1,
 			"changeable": 1
@@ -405,7 +405,7 @@
 			"name": "暴風",
 			"type": 1,
 			"api": "http://127.0.0.1:10079/p/0/proxy/https://bfzyapi.com/api.php/provide/vod?",
-			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=proxy&url=",
+			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=noproxy&url=",
 			"searchable": 1,
 			"changeable": 1
 		},
@@ -423,7 +423,7 @@
 			"name": "量子",
 			"type": 1,
 			"api": "http://127.0.0.1:10079/p/0/proxy/http://cj.lziapi.com/api.php/provide/vod/?",
-			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=proxy&url=",
+			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=noproxy&url=",
 			"playerType":1,
 			"searchable": 1,
 			"changeable": 1
@@ -433,7 +433,7 @@
 			"name": "非凡",
 			"type": 1,
 			"api": "http://127.0.0.1:10079/p/0/proxy/http://cj.ffzyapi.com/api.php/provide/vod/?",
-			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=proxy&url=",
+			"playUrl": "json:http://127.0.0.1:10079/parse/?thread=0&proxy=noproxy&url=",
 			"playerType":1,
 			"searchable": 1,
 			"changeable": 1,
