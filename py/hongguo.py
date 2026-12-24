@@ -1643,11 +1643,48 @@ _HG_STREAM_ROUTE_OFFLINE_HINT = (
  "请改用红果 App 自身的 video_model 磁盘缓存 + /video/fplay 取流"
 )
 
+# 2026-12-20 真机取证（com.fongmi.vodplus，PKX110）：
+#   上面那句提示对「凭据齐全但路由下线」是对的，但对**新剧**是误导。
+#   实测新剧 200 集 vid 与 App 侧 54 条 MMKV 凭据交集为 0/200，
+#   于是 _hg_app_cached_entry 直接回空、退回取流接口拿空体，
+#   最终报「上游取流仍在空体窗口（12.0s 内已失败）」——
+#   把「这一集没有 App 侧凭据」误报成「服务端下线」，运维照提示去装 App
+#   也救不回这一集（App 播过这一集才会落盘凭据）。
+#   两种成因必须分开报，否则日志会一直指向错误的处置方向。
+_HG_STREAM_NO_CRED_HINT = (
+ "该 vid 在红果 App 侧没有播放凭据（MMKV video_model 缓存 / fplay / oracle 均无记录），"
+ "且取流接口已下线，故无法起播；"
+ "处置：在装了红果 App 的同一台设备上把这一集播一次，"
+ "或用 LSPosed oracle 模块 dump 该 vid 的播放模型后重试"
+)
+
+def _hg_has_app_credential(video_id: str) -> bool:
+ """该 vid 在 App 侧是否已有落盘凭据（fplay / MMKV 直链 / oracle 任一）。
+
+ 只查已解析的缓存表，不发网络请求、不拉 su，供错误分类用。
+ """
+ vid = str(video_id)
+ try:
+  entry = _hg_app_cache_models().get(vid)
+  if isinstance(entry, Mapping) and (entry.get("fplay") or entry.get("video_list")):
+   return True
+ except Exception:
+  pass
+ try:
+  if _hg_oracle_row(vid, "1080").get("main_url"):
+   return True
+ except Exception:
+  pass
+ return False
+
 def _hg_is_offline_stream_error(error: BaseException | None) -> bool:
  """判断异常是否为"取流路由空体/下线"。"""
  if error is None:
   return False
  text = str(error).lower()
+ # 「无凭据」是更具体的成因，优先归类，别再报成路由下线。
+ if "无红果 app 侧播放凭据" in text or "no app credential" in text:
+  return False
  return ("empty response" in text
   or "空响应" in text
   or "空体窗口" in text
@@ -1655,6 +1692,13 @@ def _hg_is_offline_stream_error(error: BaseException | None) -> bool:
   or "empty body" in text
   or "video_model 为空" in text
   or "video_tab 未返回清晰度列表" in text)
+
+def _hg_is_no_credential_error(error: BaseException | None) -> bool:
+ """判断异常是否为"该 vid 在 App 侧没有播放凭据"。"""
+ if error is None:
+  return False
+ text = str(error).lower()
+ return ("无红果 app 侧播放凭据" in text or "no app credential" in text)
 
 # ===== 空体高峰期的后台重试 =====
 # 2026-11-12 实测：站点空体是成波来的（两个端点 × 两个 host 全空，持续数十秒），
@@ -1812,6 +1856,13 @@ def _stream_session(
      sessions.pop(next(iter(sessions)), None)
     sessions[cache_key] = cached_session
    return cached_session
+  # 熔断命中：把「为什么失败」讲清楚，不要一律报成空体窗口。
+  # 没有 App 侧凭据时，真正的原因是「这一集压根没凭据」，
+  # 报成「空体窗口」会让处置方向跑偏（见 _HG_STREAM_NO_CRED_HINT）。
+  if not _hg_has_app_credential(video_id):
+   raise HongguoPluginError(
+    "该 vid 无红果 App 侧播放凭据，取流接口亦已下线（%ss 内已失败）" % _STREAM_FAIL_TTL
+   )
   raise HongguoPluginError("上游取流仍在空体窗口（%ss 内已失败）" % _STREAM_FAIL_TTL)
  # 预热线程与播放器可能同时请求同一集；用 in-flight 事件去重，
  # 避免重复拉 video_model 与 moov（冷启动 3~18s，重复会叠加首字节延迟）。
@@ -1840,11 +1891,25 @@ def _stream_session(
   except Exception:
    session = None
   if session is None:
-   model = _video_model_rotating(video_id, dict(config or {}))
+   # 先判凭据：App 侧没有任何落盘凭据时，取流接口（已下线）必然回空体，
+   # 白跑 4 轮 host/签名重试（~4s）才失败，且报出来的是笼统的「空响应」，
+   # 看不出真正原因是「这一集没有凭据」。所以先取凭据状态，
+   # 再把取流接口的空体异常翻译成真因（仍保留调用，服务端翻回来就能走）。
+   has_cred = _hg_has_app_credential(video_id)
+   try:
+    model = _video_model_rotating(video_id, dict(config or {}))
+   except Exception as upstream_err:
+    if not has_cred:
+     raise HongguoPluginError(
+      "该 vid 无红果 App 侧播放凭据，取流接口亦已下线"
+     ) from upstream_err
+    raise
    _, item = _select_quality(_video_list_from_model(model), quality)
    key_seed = _key_seed_from_model(model)
    url = resolve_media_url(item, key_seed)
    spade = _spade_value(item)
+   if not url and not has_cred:
+    raise HongguoPluginError("该 vid 无红果 App 侧播放凭据，取流接口亦已下线")
    if not url:
     raise HongguoPluginError("播放模型缺少地址")
    if not spade:
@@ -2670,7 +2735,11 @@ class _StreamHandler(BaseHTTPRequestHandler):
   except Exception:
    pass
   message = "hg media session failed: %s" % detail
-  if _hg_is_offline_stream_error(error):
+  # 成因分类（2026-12-20）：无凭据与路由下线是两件事，提示必须分别给，
+  # 否则日志会把「这一集 App 没落盘凭据」误导向「去装 App 取流」。
+  if _hg_is_no_credential_error(error):
+   message += " | " + _HG_STREAM_NO_CRED_HINT
+  elif _hg_is_offline_stream_error(error):
    # 取流路由已下线时把真实原因带回去：播放器只看到 502 时无从判断是
    # 站点接口关了还是本机网络问题，日志里也只有一句 Response code: 502。
    message += " | " + _HG_STREAM_ROUTE_OFFLINE_HINT
@@ -6082,7 +6151,7 @@ def _hg_app_signed_post(path: str, body: dict, config: dict, timeout: int = 25) 
     except Exception:
      last = "invalid json"
      continue
-    if isinstance(data, dict) and data.get("code") == 0:
+    if _hg_response_ok(data):
      return data
     last = "code=%s %s" % (data.get("code"), str(data.get("message") or "")[:40])
     if _hg_response_looks_unauthorized(data) and not reregistered:
@@ -6421,7 +6490,7 @@ def _hg_register_once(device_id: str, install_id: str, timeout: int = 20) -> dic
   except Exception:
    last = "invalid json"
    continue
-  if isinstance(data, dict) and data.get("code") in (0, None) and not data.get("error"):
+  if _hg_response_ok(data) and not data.get("error"):
    return {"ok": True, "response": data}
   last = "code=%s msg=%s" % (data.get("code"), str(data.get("message") or "")[:60])
  return {"ok": False, "error": last or "register failed"}
@@ -6497,6 +6566,39 @@ def _hg_register_invalidate(reason: str = "") -> None:
  except Exception:
   pass
 
+def _hg_response_ok(data: Any) -> bool:
+ """判断 App 响应是否成功。
+
+    2026-12-20 真机取证：App 接口成功响应的形状不唯一——
+      {"code":0, "message":"请求成功", ...}        （常见）
+      {"BaseResp":{"StatusCode":0,"StatusMessage":"success"}, ...}（无 code 字段）
+    只认 code==0 会把后者误判成失败并打印 "code=None"（真机日志已出现）。
+    这里把 BaseResp.StatusCode 也当作成功判据。
+    """
+ if not isinstance(data, Mapping):
+  return False
+ code = data.get("code")
+ if code is not None:
+  try:
+   return int(code) == 0
+  except (TypeError, ValueError):
+   pass
+ base = data.get("BaseResp")
+ if isinstance(base, Mapping):
+  status = base.get("StatusCode")
+  if status is not None:
+   try:
+    return int(status) == 0
+   except (TypeError, ValueError):
+    pass
+  # 有 BaseResp 但没有 StatusCode：按 StatusMessage 判定
+  msg = str(base.get("StatusMessage") or "").strip().lower()
+  if msg in ("success", "ok", ""):
+   return True
+ # 既无 code 也无 BaseResp：只要带了 data 就认为拿到了东西
+ return "data" in data
+
+
 def _hg_response_looks_unauthorized(payload: Any) -> bool:
  """判断响应是否属于「登录态/注册态失效」。"""
  text = ""
@@ -6562,7 +6664,7 @@ def _hg_app_post(path: str, body: dict, config: dict | None = None, timeout: int
     except Exception:
      last = "invalid json"
      continue
-    if isinstance(data, dict) and data.get("code") == 0:
+    if _hg_response_ok(data):
      return data
     last = "code=%s %s" % (data.get("code"), str(data.get("message") or "")[:40])
    except Exception as error:
@@ -6653,6 +6755,386 @@ def _hg_app_episode_list(video_data: dict) -> list[dict]:
   })
  out.sort(key=lambda x: (x["index"], x["vid"]))
  return out
+
+# ===== App 端内容通道（分类 / 首页推荐流 / 搜索）=====
+# 2026-12-20 用 rea 逆向红果 App（红果免费短剧_7.4.5.32.apk，26 个 dex）后定论：
+# 内容通道全部走 App 自有接口，不再依赖官网 SSR。官网 /detail 的 vid_list 已退化
+# 成 3 条 v1_ 预览形态（不可取流），官网分类页也只剩 tab/topic 两个有效参数。
+#
+# 三条 App 通道（均实测 code=0）：
+#   1) 分类+筛选  POST /reading/distribution/category/landpage/v1/
+#        req_type=only_panel   -> selector_rows（筛选面板，含 session_id）
+#        req_type=only_content -> video_data（每页 18 条，next_offset 翻页）
+#        req_scene: default(找剧)/short_play(真人剧)/comic_series(漫剧)/ai_series(AI剧)
+#   2) 首页推荐流 GET  /reading/bookapi/bookmall/tab/v2/?tab_type=8|38
+#        tab_item -> cell_data -> cell_data -> video_data（三层嵌套）
+#   3) 搜索       GET  /reading/bookapi/search/tab/v1/（签名同 bookmall）
+# 签名统一走 _core_sixgod；GET 与 POST 用同一套 params/headers。
+
+_HG_LANDPAGE_PATH = "/reading/distribution/category/landpage/v1/"
+_HG_BOOKMALL_TAB_PATH = "/reading/bookapi/bookmall/tab/v2/"
+_HG_BOOKMALL_MORE_PATH = "/reading/bookapi/bookmall/cell/change/v1/"
+_HG_SEARCH_TAB_PATH = "/reading/bookapi/search/tab/v1/"
+_HG_LANDPAGE_LIMIT = 18
+# tid -> (显示名, req_scene)。与官网通道同名，保住已有收藏/配置。
+_HG_APP_CLASS_SCENES = {
+ "drama": ("真人剧", "short_play"),
+ "comic_drama": ("漫剧", "comic_series"),
+ "ai_drama": ("AI剧", "ai_series"),
+ "find_drama": ("找剧", "default"),
+}
+_HG_APP_CLASS_ALIAS = {
+ "all": "drama",
+ "real-drama": "drama",
+ "comic": "comic_drama",
+ "comic-drama": "comic_drama",
+ "comic_series": "comic_drama",
+ "ai_comic": "ai_drama",
+ "ai_manju": "ai_drama",
+ "ai_series": "ai_drama",
+ "find-drama": "find_drama",
+ "default": "find_drama",
+ "真人剧": "drama",
+ "漫剧": "comic_drama",
+ "AI剧": "ai_drama",
+ "找剧": "find_drama",
+}
+# 推荐流频道：8=找剧、38=真人剧（App 首页频道号，实测有效）
+_HG_FEED_TABS = {"find_drama": 8, "drama": 38}
+_HG_PANEL_CACHE: dict = {}
+_HG_FEED_CACHE: dict = {}
+# App 搜索游标（search_id/passback/offset）按「关键词|页码」暂存，跨调用续页
+_HG_SEARCH_STATE: dict = {"cursors": {}}
+
+
+def _hg_app_signed_get(path: str, extra: Mapping[str, Any] | None = None,
+ config: dict | None = None, timeout: int = 20) -> dict:
+ """带 App 签名的 GET 调用（bookmall 推荐流 / 搜索用）。
+
+    与 _hg_app_signed_post 同一套 _core_sixgod 签名与设备参数，只是把 body 换成
+    query string。实测 tab_type=8/38 与 search/tab 均回 code=0。
+    """
+ devices = _device_config(dict(config or {}))
+ params = _hg_app_sign_params(devices)
+ for key, value in dict(extra or {}).items():
+  if value is None:
+   continue
+  params[key] = value if isinstance(value, str) else (
+   "true" if value is True else ("false" if value is False else str(value)))
+ query = _encode_query(params)
+ headers = {
+  "User-Agent": APP_UA,
+  "Accept": "application/json",
+ }
+ last = ""
+ for host in _HG_APP_API_HOSTS:
+  try:
+   signed_headers, signed_url = _core_sixgod(
+    host + path, params, devices, {}, headers)
+   response = requests.get(signed_url, headers=signed_headers, timeout=timeout)
+   if not response.content:
+    last = "empty response"
+    continue
+   try:
+    data = response.json()
+   except Exception:
+    last = "invalid json"
+    continue
+   if _hg_response_ok(data):
+    return data
+   last = "code=%s %s" % (data.get("code"), str(data.get("message") or "")[:40])
+  except Exception as error:
+   last = "%s: %s" % (error.__class__.__name__, error)
+ try:
+  print("hg app get failed: %s (%s)" % (path, last))
+ except Exception:
+  pass
+ return {}
+
+
+def _hg_landpage_panel(scene: str, config: dict | None = None) -> dict:
+ """App 筛选面板：scene -> {rows, session_id}。结果缓存 10 分钟。
+
+    rows 为 [{key, name, value:[{n,v}]}]，直接就是六壳 filters 的形状。
+    """
+ now = time.time()
+ cached = _HG_PANEL_CACHE.get(scene)
+ if cached and now - cached[0] < 600:
+  return cached[1]
+ try:
+  data = _hg_app_signed_post(_HG_LANDPAGE_PATH, {
+   "req_scene": scene,
+   "need_selector_panel": False,
+   "req_type": "only_panel",
+  }, dict(config or {}), timeout=25)
+ except Exception:
+  data = {}
+ payload = (data or {}).get("data") if isinstance(data, Mapping) else None
+ payload = payload if isinstance(payload, Mapping) else {}
+ rows: list = []
+ for row in payload.get("selector_rows") or []:
+  if not isinstance(row, Mapping):
+   continue
+  key = _text(row.get("type"))
+  if not key:
+   continue
+  row_name = _text(row.get("row_name"))
+  # 行名「全部主题」去掉「全部」当筛选名（与 App 面板一致）
+  name = row_name[2:] if row_name.startswith("全部") and len(row_name) > 2 else row_name
+  values = [{"n": "全部", "v": ""}]
+  for item in row.get("items") or []:
+   if not isinstance(item, Mapping):
+    continue
+   item_id = _text(item.get("selector_item_id"))
+   item_name = _text(item.get("show_name"))
+   if not item_id or not item_name:
+    continue
+   values.append({"n": item_name, "v": item_id})
+  if len(values) < 2:
+   continue
+  rows.append({"key": key, "name": name or key, "value": values})
+ out = {"rows": rows, "session_id": _text(payload.get("session_id"))}
+ _HG_PANEL_CACHE[scene] = (now, out)
+ return out
+
+
+def _hg_landpage_content(scene: str, select_items: Mapping[str, Any],
+ offset: int, config: dict | None = None,
+ session_id: str = "") -> dict:
+ """App 分类内容页：返回 {items, next_offset, has_more, session_id}。
+
+    select_items 形如 {"category_dim_theme": ["cate_5021"]}；空数组=全部。
+    offset=0 时 client_req_type=3（首屏），之后为 2（续页）。
+    """
+ clean: dict = {}
+ for key, value in dict(select_items or {}).items():
+  key = _text(key)
+  if not key:
+   continue
+  if isinstance(value, (list, tuple, set)):
+   picked = [_text(x) for x in value if _text(x)]
+  else:
+   text = _text(value)
+   picked = [text] if text else []
+  if picked:
+   clean[key] = picked
+ offset = max(0, int(offset or 0))
+ try:
+  data = _hg_app_signed_post(_HG_LANDPAGE_PATH, {
+   "filter_ids": "",
+   "req_scene": scene,
+   "offset": offset,
+   "need_selector_panel": False,
+   "limit": _HG_LANDPAGE_LIMIT,
+   "select_items": clean,
+   "session_id": session_id or "",
+   "req_type": "only_content",
+   "client_req_type": 3 if offset == 0 else 2,
+  }, dict(config or {}), timeout=25)
+ except Exception:
+  data = {}
+ payload = (data or {}).get("data") if isinstance(data, Mapping) else None
+ payload = payload if isinstance(payload, Mapping) else {}
+ return {
+  "cells": payload.get("video_data") or [],
+  "next_offset": _int(payload.get("next_offset") or 0),
+  "has_more": bool(payload.get("has_more")),
+  "session_id": _text(payload.get("session_id")),
+ }
+
+
+def _hg_app_card(cell: Mapping[str, Any]) -> dict:
+ """App 剧目 cell -> 六壳 vod 条目（landpage 与 bookmall 共用同一形状）。"""
+ sid = _text(cell.get("series_id"))
+ if not sid:
+  return {}
+ name = _text(cell.get("title"))
+ try:
+  episodes = int(cell.get("episode_cnt") or 0)
+ except (TypeError, ValueError):
+  episodes = 0
+ remarks = "全%d集" % episodes if episodes else ""
+ score = _text(cell.get("score"))
+ play = _int(cell.get("play_cnt") or 0)
+ if play >= 10000:
+   play_text = "%.1f万" % (play / 10000.0)
+ elif play:
+   play_text = str(play)
+ else:
+   play_text = ""
+ tags = []
+ if score:
+   tags.append("评分 %s" % score)
+ if play_text:
+   tags.append(play_text + "播放")
+ if remarks:
+   tags.append(remarks)
+ return {
+  "vod_id": sid,
+  "vod_name": name,
+  "vod_pic": _text(cell.get("cover") or cell.get("horiz_cover")),
+  "vod_year": "",
+  "vod_area": "",
+  "vod_director": "",
+  "vod_actor": _text(cell.get("copyright")),
+  "vod_content": _text(cell.get("video_desc") or cell.get("video_desc")),
+  "vod_remarks": " · ".join(tags),
+  "type_name": _text(cell.get("copyright")),
+ }
+
+
+def _hg_app_feed(tab_type: int, config: dict | None = None) -> dict:
+ """App 首页推荐流：返回 {items, next_offset, session_id, more}。
+
+    结构是三层嵌套 tab_item -> cell_data -> cell_data -> video_data(list)；
+    只取带 series_id 的剧目条目，其余（banner/合辑占位）跳过。
+    """
+ try:
+  data = _hg_app_signed_get(_HG_BOOKMALL_TAB_PATH, {
+   "tab_type": tab_type,
+   "client_req_type": 1,
+  }, dict(config or {}), timeout=20)
+ except Exception:
+  data = {}
+ payload = (data or {}).get("data") if isinstance(data, Mapping) else None
+ payload = payload if isinstance(payload, Mapping) else {}
+ items: list = []
+ seen: set = set()
+ next_offset = 0
+ session_id = ""
+ more = False
+ for tab in payload.get("tab_item") or []:
+  if not isinstance(tab, Mapping):
+   continue
+  if not session_id:
+   session_id = _text(tab.get("session_id"))
+  for cell in tab.get("cell_data") or []:
+   if not isinstance(cell, Mapping):
+    continue
+   offset = _int(cell.get("next_offset") or 0)
+   if offset > next_offset:
+    next_offset = offset
+   for leaf in cell.get("cell_data") or []:
+    if not isinstance(leaf, Mapping):
+     continue
+    videos = leaf.get("video_data")
+    rows = videos if isinstance(videos, list) else ([videos] if isinstance(videos, Mapping) else [])
+    for row in rows:
+     if not isinstance(row, Mapping):
+      continue
+     card = _hg_app_card(row)
+     vid = card.get("vod_id")
+     if vid and vid not in seen:
+      seen.add(vid)
+      items.append(card)
+    if items:
+     more = True
+ return {"items": items, "next_offset": next_offset,
+  "session_id": session_id, "more": more}
+
+
+def _hg_app_feed_more(base: Mapping[str, Any], cursor: Mapping[str, Any],
+ config: dict | None = None) -> dict:
+ """推荐流续页：bookmall/cell/change 按 next_offset 取下一批。"""
+ params = {
+  "cell_id": _text(base.get("cell_id")),
+  "tab_type": _int(base.get("tab_type") or 0),
+  "show_type": _text(base.get("show_type")),
+  "client_template": _text(base.get("client_template")),
+  "version_tag": _text(base.get("version_tag")),
+  "session_id": _text(cursor.get("session_id")),
+  "offset": _int(cursor.get("offset") or 0),
+  "client_req_type": 2,
+ }
+ params = {k: v for k, v in params.items() if v not in ("", 0)}
+ try:
+  data = _hg_app_signed_get(_HG_BOOKMALL_MORE_PATH, params,
+   dict(config or {}), timeout=20)
+ except Exception:
+  data = {}
+ payload = (data or {}).get("data") if isinstance(data, Mapping) else None
+ payload = payload if isinstance(payload, Mapping) else {}
+ view = payload.get("cell_view")
+ items: list = []
+ rows = view if isinstance(view, list) else ([view] if isinstance(view, Mapping) else [])
+ for row in rows:
+  if not isinstance(row, Mapping):
+   continue
+  card = _hg_app_card(row)
+  if card.get("vod_id"):
+   items.append(card)
+ return {"items": items,
+  "next_offset": _int(payload.get("next_offset") or 0),
+  "session_id": _text(payload.get("session_id")),
+  "more": bool(payload.get("has_more"))}
+
+
+def _hg_app_search(query: str, cursor: Mapping[str, Any] | None = None,
+ count: int = 24, config: dict | None = None) -> dict:
+ """App 搜索：search/tab 首次不带 search_id，续页带 search_id/passback。
+
+    2026-12-20 实测响应形状（与 landpage/bookmall 不同）：结果不在 data 下，
+    而在顶层 search_tabs[].data[].video_data[]，每条 video_data 元素就是一个
+    剧目（含 series_id/title/cover/episode_cnt）。
+    """
+ cursor = dict(cursor or {})
+ first = not _text(cursor.get("search_id"))
+ params: dict = {
+  "query": query,
+  "search_source": 2,
+  "offset": _int(cursor.get("offset") or 0),
+  "count": count,
+  "bookstore_tab": -1,
+  "use_lynx": False,
+  "from_rs": False,
+  "only_feed": False,
+  "only_large_card": False,
+  "is_first_enter_search": first,
+ }
+ if not first:
+  params.update({
+   "tab_type": 11,
+   "search_id": _text(cursor.get("search_id")),
+   "passback": _text(cursor.get("passback")),
+   "last_search_page_query": query,
+  })
+ try:
+  data = _hg_app_signed_get(_HG_SEARCH_TAB_PATH, params,
+   dict(config or {}), timeout=25)
+ except Exception:
+  data = {}
+ if not isinstance(data, Mapping):
+  data = {}
+ items: list = []
+ seen: set = set()
+ next_cursor = {"search_id": "", "passback": "", "offset": 0}
+ offset_seen = _int(cursor.get("offset") or 0)
+ for tab in data.get("search_tabs") or []:
+  if not isinstance(tab, Mapping):
+   continue
+  # 游标：search_result_id / passback 在 cell 上；offset 用 next_offset 推进
+  for cell in tab.get("data") or []:
+   if not isinstance(cell, Mapping):
+    continue
+   if not next_cursor["search_id"]:
+    next_cursor["search_id"] = _text(cell.get("search_result_id") or cell.get("book_id"))
+    next_cursor["passback"] = _text(cell.get("passback"))
+   off = _int(cell.get("next_offset") or 0)
+   if off > offset_seen:
+    offset_seen = off
+   videos = cell.get("video_data")
+   rows = videos if isinstance(videos, list) else ([videos] if isinstance(videos, Mapping) else [])
+   for row in rows:
+    if not isinstance(row, Mapping):
+     continue
+    card = _hg_app_card(row)
+    vid = card.get("vod_id")
+    if vid and vid not in seen:
+     seen.add(vid)
+     items.append(card)
+ next_cursor["offset"] = offset_seen
+ return {"items": items, "cursor": next_cursor,
+  "total": _int(data.get("total_count") or 0)}
 
 # ===== App 端播放链路（红果 App com.phoenix.read）=====
 # App 取流分两步：
@@ -7766,53 +8248,49 @@ class Spider(_BaseSpider):
    pass
 
  def homeContent(self, filter):
-  class_list = [{"type_id": tid, "type_name": name} for tid, (name, _route) in
-   list(_HG_CATEGORY_ROUTES.items()) + list(_HG_RANK_ROUTES.items())]
-  # 站点只在 /category?tab=1&topic= 下生效主题筛选（真人剧库）；漫剧/AI剧
-  # 没有 tab 入口、漫画(tab=2)不收 topic，所以筛选只挂在真人剧分类上，
-  # 其余分类不放行筛选项，避免出现"选了不生效"的死筛。
-  # 只放实测生效的主题（服务端返回列表与不带 topic 时完全不同）：
-  # 玄幻 cate_1019 / 奇幻 cate_1020 / 科幻 cate_1092 / 志怪 cate_1027 /
-  # 喜剧 cate_303 / 青春 cate_297 / 悬疑 cate_165。
-  groups = [
-   {"key": "topic", "name": "主题", "value": [
-    {"n": "全部", "v": ""}, {"n": "玄幻", "v": "cate_1019"}, {"n": "奇幻", "v": "cate_1020"},
-    {"n": "科幻", "v": "cate_1092"}, {"n": "志怪", "v": "cate_1027"}, {"n": "喜剧", "v": "cate_303"},
-    {"n": "青春", "v": "cate_297"}, {"n": "悬疑", "v": "cate_165"},
-   ]},
-  ]
-  filter_dict = {"drama": groups, "all": groups}
-  home_list = []
+  # 分类与筛选全部走 App 端（2026-12-20 起）：
+  #   分类列表 = App landpage 的四个 req_scene（找剧/真人剧/漫剧/AI剧）
+  #   筛选面板 = App landpage only_panel 的 selector_rows（动态取，不写死）
+  # 官网 SSR 已不再参与（其 vid_list 退化为 v1_ 预览、分类页只剩 tab/topic）。
+  class_list = [{"type_id": tid, "type_name": name}
+   for tid, (name, _scene) in _HG_APP_CLASS_SCENES.items()]
+  cfg = self._hg_cfg()
+  filter_dict: dict = {}
+  for tid, (_name, scene) in _HG_APP_CLASS_SCENES.items():
+   try:
+    rows = _hg_landpage_panel(scene, cfg).get("rows") or []
+   except Exception:
+    rows = []
+   # 「找剧」能用体裁行切真人/漫/AI；其余分类体裁已固定，不再显示该行
+   rows = [r for r in rows if tid == "find_drama" or r.get("key") != "genre"]
+   if rows:
+    filter_dict[tid] = rows
+   item = next((c for c in class_list if c.get("type_id") == tid), None)
+   if item is not None and rows:
+    item["filters"] = rows
+  # 首页列表 = App 推荐流（tab_type=38 真人剧频道）
+  home_list: list = []
   try:
-   data = _data(SITE + "/")
-   page = (data.get("loaderData") or {}).get("page") or {}
-   seen = set()
-   for sec in (page.get("homeSections") or []):
-    for v in (sec.get("video_list") or []):
-     it = _item(v)
-     vid = str(it.get("vod_id") or "")
-     if vid and vid not in seen:
-      seen.add(vid)
-      home_list.append(it)
+   home_list = _hg_app_feed(_HG_FEED_TABS["drama"], cfg).get("items") or []
   except Exception:
    home_list = []
   return {"class": class_list, "filters": filter_dict, "list": home_list[:40]}
+
  def homeVideoContent(self):
+  # App 推荐流，不依赖官网
   try:
-   data = _data(SITE + "/")
-   page = (data.get("loaderData") or {}).get("page") or {}
-   out = []
-   seen = set()
-   for sec in (page.get("homeSections") or []):
-    for v in (sec.get("video_list") or []):
-     it = _item(v)
-     vid = str(it.get("vod_id") or "")
-     if vid and vid not in seen:
-      seen.add(vid)
-      out.append(it)
+   out = _hg_app_feed(_HG_FEED_TABS["drama"], self._hg_cfg()).get("items") or []
    return {"list": out[:60]}
   except Exception:
    return {"list": []}
+
+ def _hg_cfg(self) -> dict:
+  """当前设备身份（App 接口签名用）。"""
+  return {
+   "device_id": self.device_id or "",
+   "install_id": self.install_id or "",
+   "cdid": getattr(self, "cdid", "") or "",
+  }
 
  @staticmethod
  def _extend_dict(extend) -> dict:
@@ -7827,65 +8305,130 @@ class Spider(_BaseSpider):
   for k, v in extend.items():
    if v is None:
     continue
+   # 列表/元组原样保留（App select_items 要数组），其余转字符串
+   if isinstance(v, (list, tuple)):
+    picked = [str(x).strip() for x in v if str(x or "").strip()]
+    if picked:
+     out[str(k)] = picked
+    continue
    text = str(v).strip()
    if text and text not in ("all", "0"):
     out[str(k)] = text
   return out
 
  def categoryContent(self, tid, pg, filter, extend):
+  # 分类内容全部走 App landpage（2026-12-20 起）：
+  #   offset 翻页由 App 的 next_offset 驱动，每页 18 条；
+  #   筛选项来自 extend（六壳把选中的 filters 原样回传），
+  #   形如 {"category_dim_theme": "cate_5021"}。
   try:
    page = max(1, int(pg))
   except (TypeError, ValueError):
    page = 1
   tid = str(tid or "")
-  extend = self._extend_dict(extend)
-  topic = extend.get("topic") or ""
+  cfg = self._hg_cfg()
+  scene_key = _HG_APP_CLASS_ALIAS.get(tid) or (
+   tid if tid in _HG_APP_CLASS_SCENES else "drama")
+  _name, scene = _HG_APP_CLASS_SCENES[scene_key]
 
-  # 排行榜（最热/最新）：站点单页 20 条，不翻页
-  rank_key = _HG_RANK_ALIAS.get(tid) or (tid if tid in _HG_RANK_ROUTES else "")
-  if rank_key:
-   return _rank_result(page, _rank_loader(_HG_RANK_ROUTES[rank_key][1]))
+  # extend -> select_items：{筛选行 type: [选中 id]}
+  raw = self._extend_dict(extend)
+  select_items: dict = {}
+  for key, value in raw.items():
+   key = str(key or "").strip()
+   if not key or key in ("topic",):
+    continue
+   # 壳可能回传字符串（"cate_5021"）、JSON 数组串或真数组；统一成列表
+   if isinstance(value, str):
+    text = value.strip()
+    if text.startswith("["):
+     try:
+      parsed = json.loads(text)
+      values = parsed if isinstance(parsed, list) else [parsed]
+     except Exception:
+      values = [text]
+    else:
+     values = [text]
+   elif isinstance(value, (list, tuple)):
+    values = list(value)
+   else:
+    values = [value]
+   picked = [str(v).strip() for v in values if str(v or "").strip()]
+   if picked:
+    select_items[key] = picked
 
-  # 内容通道：真人剧/漫剧/AI剧/漫画
-  route_key = _HG_CATEGORY_ALIAS.get(tid) or (tid if tid in _HG_CATEGORY_ROUTES else "")
-  if route_key:
-   route = _HG_CATEGORY_ROUTES[route_key][1]
-   # 真人剧/漫画有等价的查询式页（tab=1/tab=2），分页与主题筛选都在那生效，
-   # 走查询式；漫剧/AI剧 没有 tab 入口，只能用路径页（只认 page，站点没有
-   # 分通道的主题筛选，筛选项不在这两个分类上出现）。
-   if route in ("real-drama", "comic"):
-    q = {"tab": "1" if route == "real-drama" else "2"}
-    if topic:
-     q["topic"] = topic
-    return _page_result(page, _category_loader(page, q))
-   return _page_result(page, _route_category_loader(route, page))
+  # 首屏取 App 面板拿 session_id（分类内容需要它续话）
+  session_id = ""
+  try:
+   session_id = _hg_landpage_panel(scene, cfg).get("session_id") or ""
+  except Exception:
+   session_id = ""
 
-  # 查询式分类页：tab(1=真人剧/2=漫画) + topic
-  q = {"tab": "2" if tid in ("comic", "漫画") else "1"}
-  if topic:
-   q["topic"] = topic
-  return _page_result(page, _category_loader(page, q))
+  # landpage 用 next_offset 翻页，不认页码：第 N 页 = 累计翻 (N-1)*18
+  offset = (page - 1) * _HG_LANDPAGE_LIMIT
+  try:
+   result = _hg_landpage_content(scene, select_items, offset, cfg, session_id)
+  except Exception:
+   result = {"cells": [], "next_offset": 0, "has_more": False, "session_id": ""}
+  cells = result.get("cells") or []
+  items = []
+  # 跨页去重：推荐流会在不同 offset 重复推同一部剧，按「分类|vod_id」记住已出过的
+  seen_key = "cat|%s" % scene_key
+  seen_all = _HG_SEARCH_STATE.setdefault("seen", {}).setdefault(seen_key, set())
+  if page == 1:
+   seen_all.clear()
+  for cell in cells:
+   if not isinstance(cell, Mapping):
+    continue
+   card = _hg_app_card(cell)
+   vid = card.get("vod_id")
+   if not vid or vid in seen_all:
+    continue
+   seen_all.add(vid)
+   items.append(card)
+  # App 不返回总条数：has_more 决定是否还有下一页
+  pagecount = page + 1 if result.get("has_more") and items else page
+  return {
+   "page": page,
+   "pagecount": max(1, pagecount),
+   "limit": len(items),
+   "total": 0,
+   "list": items,
+  }
 
  def searchContent(self, key, quick=False, pg="1"):
+  # 搜索走 App search/tab（2026-12-20 起），不再用官网搜索 API。
+  # App 用 search_id + passback + offset 做游标翻页，页码只是本地换算。
   try:
    page = max(1, int(pg))
   except (TypeError, ValueError):
    page = 1
   key = str(key or "").strip() or "短剧"
-  # 官网搜索 API 支持真翻页；空结果/失败再回退 SSR。AI漫剧/漫剧 只是普通
-  # 关键词，站点不按词过滤，也不再需要关键词轮换（那会打乱翻页语义）。
-  p = _search_loader(key, page)
-  rows = p.get("searchList") or []
-  total = int(p.get("totalCount") or len(rows) or 0)
-  # 搜索 API 真分页（实测 214 条 / 22 页，每页 10 条）；totalPages 在越界
-  # 请求时会回显请求页码，不可信，优先用 totalCount 推算。
-  pagecount = (total + 9) // 10 if total else int(p.get("totalPages") or 0)
+  cfg = self._hg_cfg()
+  # 游标按「关键词+页码」缓存：首次请求拿 search_id，后续页带着续
+  cache_key = "%s|%d" % (key, page)
+  cursor = _HG_SEARCH_STATE.get("cursors", {}).get(cache_key)
+  if cursor is None:
+   prev = _HG_SEARCH_STATE.get("cursors", {}).get("%s|%d" % (key, page - 1)) if page > 1 else None
+   cursor = dict(prev or {})
+  try:
+   result = _hg_app_search(key, cursor, 24, cfg)
+  except Exception:
+   result = {"items": [], "cursor": {}, "total": 0}
+  items = result.get("items") or []
+  next_cursor = result.get("cursor") or {}
+  cursors = _HG_SEARCH_STATE.setdefault("cursors", {})
+  if next_cursor.get("search_id"):
+   cursors[cache_key] = next_cursor
+   cursors["%s|%d" % (key, page + 1)] = next_cursor
+  # App 不返回总数：有结果就认为还有下一页，空页即末页
+  pagecount = page + 1 if items else page
   return {
    "page": page,
    "pagecount": max(1, pagecount),
-   "limit": len(rows),
-   "total": total or len(rows),
-   "list": [_item(x) for x in rows],
+   "limit": len(items),
+   "total": result.get("total") or len(items),
+   "list": items,
   }
 
  def searchContentPage(self, key, quick=False, pg="1"):
@@ -7901,42 +8444,18 @@ class Spider(_BaseSpider):
   sid = sid.replace("hg-series-v1:", "")
   if not sid:
    return {"list": []}
-  # App 真实接口优先：album_detail（封面/简介/热度）+ video_detail（完整分集表）。
-  app_cfg = {"device_id": self.device_id or "", "install_id": self.install_id or "",
-   "cdid": getattr(self, "cdid", "") or ""}
-  app_album = _hg_app_album_detail(sid, app_cfg)
+  # 详情全部走 App 端（2026-12-20 起）：multi_video_detail 一次给出完整元数据
+  # （片名/封面/简介/演员/分集表，实测 38KB / 60 集），不再请求官网 /detail
+  # （官网 vid_list 已退化为 v1_ 预览形态、多数剧 404，只会白等超时）。
+  app_cfg = self._hg_cfg()
   app_video = _hg_app_video_detail(sid, app_cfg)
   app_eps = _hg_app_episode_list(app_video)
-  # 站点弱网时的短期负缓存：120s 内已经失败过就不再白等，直接走 App 端兜底。
-  _site_fail_at = _HG_SITE_DETAIL_FAIL.get(sid) or 0
-  data = {}
-  if not (_site_fail_at and time.time() - _site_fail_at < _HG_SITE_DETAIL_FAIL_TTL):
-   try:
-    # 站点详情页只是补充信息（演员 / season_info 等）：它弱网、限流或下架时不该
-    # 拖死整个详情页。原来这里 30s 超时 x 3 次重试，最坏要白等 90s，而 App 端
-    # video_detail 0.8s 就能给出完整分集表（实测 317 集）。
-    data = _data(SITE + "/detail?series_id=" + quote(sid, safe=""),
-     timeout=_HG_SITE_DETAIL_TIMEOUT, attempts=1)
-    _HG_SITE_DETAIL_FAIL.pop(sid, None)
-   except Exception:
-    # 负缓存：站点弱网时连续点几部剧，每部都白等 12s 很伤，120s 内直接跳过站点。
-    _HG_SITE_DETAIL_FAIL[sid] = time.time()
-  p = (data.get("loaderData") or {}).get("detail_page") or {}
-  s = p.get("seriesDetail") or {}
-  if not s and not p:
-   # 站点详情页不可达：**不能直接弃剧**。App 端 video_detail 一次就能给出完整
-   # 分集表 + 片名/封面/简介（实测 0.79s / 317 集），且两边的 vid 空间完全一致
-   # （317/317 同序），所以下面用 app_eps 兜底，照样出 5 条线路 + 弹幕映射。
-   if not app_eps:
-    return {"list": []}
-  vids = s.get("vid_list") or []
-  if not vids and app_eps:
-   vids = [x["vid"] for x in app_eps]
-  actors = [str(x.get("nickname")) for x in (s.get("celebrities") or []) if isinstance(x, dict) and x.get("nickname")]
-  if not actors:
-   actors = [
-    str(x.get("nickname")) for x in (app_video.get("celebrities") or []) if isinstance(x, dict) and x.get("nickname")
-   ]
+  if not app_eps:
+   return {"list": []}
+  vids = [x["vid"] for x in app_eps if x.get("vid")]
+  actors = [
+   str(x.get("nickname")) for x in (app_video.get("celebrities") or []) if isinstance(x, dict) and x.get("nickname")
+  ]
   play_from = []
   play_url = []
   # 多线路固定暴露 5 条（超清/高清/标准/流畅/极速），名称不含"红果"。
@@ -7962,14 +8481,10 @@ class Spider(_BaseSpider):
    _dm_series_save()
   except Exception:
    pass
-  if not vids:
-   # 无 vid_list 时给一条占位，避免播放分区为空导致详情页看不到选集
-   play_from = [name for _q, name in quality_lines]
-   play_url = ["" for _q, _n in quality_lines]
-  name = str(s.get("series_name") or app_video.get("series_title") or app_album.get("title") or "")
-  pic = str(s.get("series_cover") or app_video.get("series_cover") or app_album.get("cover") or "")
-  intro = str(s.get("series_intro") or app_video.get("series_intro") or app_album.get("intro") or "")
-  remarks = str(s.get("episode_right_text") or app_video.get("episode_right_text") or "")
+  name = str(app_video.get("series_title") or "")
+  pic = str(app_video.get("series_cover") or "")
+  intro = str(app_video.get("series_intro") or "")
+  remarks = str(app_video.get("episode_right_text") or "")
   if not remarks and app_eps:
    remarks = "全%d集" % len(app_eps)
   # 视轨说明：App 播放模型里的视频轨可能是 ByteVC2(bvc2)，系统播放器解不了
@@ -8078,18 +8593,18 @@ class Spider(_BaseSpider):
      "cdid": getattr(self, "cdid", "") or "",
     }
    )
-  result = {
-   "parse": 0,
-   "jx": 0,
-   "playUrl": "",
-   "url": "http://127.0.0.1:%d/hg.mp4?%s" % (port, query),
-   "header": {"User-Agent": UA},
-  }
-  try:
-   result.update(self._danmaku_payload(port, vid))
-  except Exception:
-   pass
-  return result
+   result = {
+    "parse": 0,
+    "jx": 0,
+    "playUrl": "",
+    "url": "http://127.0.0.1:%d/hg.mp4?%s" % (port, query),
+    "header": {"User-Agent": UA},
+   }
+   try:
+    result.update(self._danmaku_payload(port, vid))
+   except Exception:
+    pass
+   return result
   # 本机服务不可用（宿主禁 bind 127.0.0.1）：直通流直接交上游直链。
   if plain_url:
    return {
@@ -8145,7 +8660,6 @@ class Spider(_BaseSpider):
 
  def localProxy(self, param):
   """壳本地代理：先走官网公开取流，再走本机缓存 + App 取流 + CENC 解密。"""
-  import traceback
   param = param or {}
   vid = str(
    param.get("vid")
@@ -8201,112 +8715,5 @@ class Spider(_BaseSpider):
    # 相容资源里的低清档是未加密直链：整片原样转发（不做 CENC 解密），
    # 但仍然要验视轨编码，bvc2 / encv 不交给播放器。
    return _hg_plain_serve(model, param)
-   if key:
-    return _hg_dash_serve(model, key, param)
-   return [500, "text/plain; charset=utf-8",
-    "App 取流模型缺少 CENC 密钥材料（spade_a）".encode("utf-8")]
   return [403, "text/plain; charset=utf-8",
    "App 端取流不可用：video_model 空体且本地无该集 fplay 缓存".encode("utf-8")]
-
-  try:
-   cfg = {
-    "device_id": str(param.get("did") or self.device_id or ""),
-    "install_id": str(param.get("iid") or self.install_id or ""),
-   }
-   series_id = str(param.get("sid") or param.get("series_id") or "")
-   user_q = str(param.get("q") or param.get("quality") or "").strip()
-   # 有原生 AES：优先 1080；纯 Python AES 很慢：先 720 保证能播，再尝试更高
-   if user_q:
-    order = [user_q, "1080", "720", "480", "360"]
-   elif _aes_is_fast():
-    order = ["1080", "720", "480", "360"]
-   else:
-    order = ["720", "480", "1080", "360"]
-   # dedupe
-   seen_q = set()
-   quals = []
-   for q in order:
-    if q and q not in seen_q:
-     seen_q.add(q)
-     quals.append(q)
-
-   # 缓存命中直接返回。用户指定线路清晰度(user_q)时，只认该清晰度缓存，
-   # 不能回退命中其它清晰度缓存（否则请求480会拿到360内容）。
-   if user_q:
-    primary = [user_q]
-   else:
-    primary = quals
-   for q in primary:
-    cached = _hg_cache_get(vid, q)
-    if cached and _hg_cached_ok(cached):
-     return [200, "video/mp4", cached]
-
-   model = _video_model_rotating(vid, cfg)
-   rows = _video_list_from_model(model)
-   if not rows:
-    return [500, "text/plain; charset=utf-8", b"empty video list"]
-
-   last_err = None
-   for wanted in quals:
-    try:
-     # 再查一次该清晰度缓存（model 解析后）
-     cached = _hg_cache_get(vid, wanted)
-     if cached and _hg_cached_ok(cached):
-      return [200, "video/mp4", cached]
-
-     _, item = _select_quality(rows, wanted)
-     key_seed = _key_seed_from_model(model)
-     url = resolve_media_url(item, key_seed)
-     spade = _spade_value(item)
-     if not url or not spade:
-      last_err = "missing url/spade q=%s" % wanted
-      continue
-
-     # 下载超时：纯 AES 环境更短，避免壳端空等后失败
-     dl_timeout = 150 if _aes_is_fast() else 90
-     media_headers = {
-      "User-Agent": MEDIA_UA,
-      "Referer": "https://novel.snssdk.com/",
-     }
-     try:
-      body = _multi_download(
-       url,
-       headers=media_headers,
-       timeout=dl_timeout,
-       workers=4 if _aes_is_fast() else 3,
-      )
-     except Exception as dl_err:
-      last_err = "download failed q=%s err=%s" % (wanted, dl_err)
-      continue
-     if not body:
-      last_err = "empty body q=%s" % wanted
-      continue
-
-     # 纯 AES 且体积过大时跳过超大 1080，减少必超时
-     if (not _aes_is_fast()) and wanted in ("1080", "4k") and len(body) > 45 * 1024 * 1024:
-      last_err = "skip large %s without native AES size=%s" % (wanted, len(body))
-      continue
-
-     plain = decrypt_mp4_cenc(body, derive_content_key(spade))
-     if len(plain) < 64 or (b"ftyp" not in plain[:64] and b"moov" not in plain[:4096]):
-      last_err = "bad mp4 after decrypt q=%s" % wanted
-      continue
-     # 视轨校验：个别清晰度解出来只有音轨，换下一个清晰度，避免播出「只有声音」的片
-     _mo, _ms = _find_box(memoryview(plain), b"moov", 0)
-     if _mo >= 0 and _ms > 8 and not _moov_has_video_track(bytes(plain[_mo:_mo + _ms])):
-      last_err = "no video track q=%s" % wanted
-      continue
-     try:
-      _hg_cache_put(vid, wanted, plain)
-     except Exception:
-      pass
-     return [200, "video/mp4", plain]
-    except Exception as one_err:
-     last_err = "%s q=%s" % (one_err, wanted)
-     continue
-
-   msg = "hg localProxy failed: %s" % last_err
-   return [500, "text/plain; charset=utf-8", msg.encode("utf-8")]
-  except Exception as exc:
-   msg = "hg localProxy failed: %s\n%s" % (exc, traceback.format_exc())
-   return [500, "text/plain; charset=utf-8", msg.encode("utf-8")]
