@@ -1,5 +1,5 @@
 {
-	"spider":"./pg.jar;md5;2d643d08abbdc9fff8febc8ba35cc5f1",
+	"spider":"./pg.jar;md5;1a3b6af9f07adb097dc2501a833e1b4b",
 	"sites":[
 		{
 			"key": "豆瓣",
@@ -542,6 +542,14 @@
 				"name": "最强国内直播(真低码)",
 				"type": 0,
 				"url": "http://127.0.0.1:10079/c/3600/null/http://127.0.0.1:35456/ysptx.m3u",
+				"ua": "okhttp/3.15",
+				"epg": "http://127.0.0.1:10079/p/0/proxy/https://epg.cdn.loc.cc?ch={name}&date={date}",
+				"logo": "http://127.0.0.1:10079/p/0/proxy/https://cdn.jsdmirror.com/gh/fanmingming/live@master/tv/{name}.png"
+			},
+			{
+				"name": "最强国内直播(ZGST4K)",
+				"type": 0,
+				"url": "http://127.0.0.1:10079/c/3600/null/http://127.0.0.1:35456/zgst.m3u",
 				"ua": "okhttp/3.15",
 				"epg": "http://127.0.0.1:10079/p/0/proxy/https://epg.cdn.loc.cc?ch={name}&date={date}",
 				"logo": "http://127.0.0.1:10079/p/0/proxy/https://cdn.jsdmirror.com/gh/fanmingming/live@master/tv/{name}.png"
